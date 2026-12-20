@@ -1,5 +1,5 @@
 -- ============================================================================
--- missile.lua (v1.2) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
+-- missile.lua (v1.3) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
 -- Mission Profile:
 --   1. BOOST  : Launch vertically, climb to APOGEE_Y (default 400), tilt-steer
 --               toward (targetX, targetZ).
@@ -16,13 +16,13 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "1.2"
+local VERSION          = "1.3"
 local DEFAULT_APOGEE_Y = 400.0
 local CLEAR_HEIGHT     = 14.0  -- m straight vertical climb off pad before tilting
 local MAX_BOOST_TILT   = 26.0  -- deg max tilt during ascent
 local MAX_CRUISE_TILT  = 30.0  -- deg max tilt during high-alt transit
 local MAX_DIVE_TILT    = 26.0  -- deg max tilt during terminal dive
-local TERMINAL_LOCK_H  = 25.0  -- m above launchY: lock straight vertical nose-down for clean HE impact
+local TERMINAL_LOCK_H  = 20.0  -- m above launchY: lock straight vertical nose-down for clean HE impact
 local MAX_CLIMB_SPEED  = 32.0  -- m/s max ascent speed
 local MAX_CRUISE_SPEED = 28.0  -- m/s max horizontal cruise speed
 local FLIP_DIST_H      = 22.0  -- m horizontal distance to trigger 180-deg flip
@@ -149,43 +149,54 @@ if ship.getInertiaTensor then
   end
 end
 
-local rawList = thrusters.list()
-if #rawList == 0 then
-  logLine("FATAL: thrusters.list() is empty!")
-  flushLog(); if logFile then logFile.close() end
-  error("No thrusters found on missile!")
-end
-
--- Build nozzles table for 1 Main + 1 Top RCS
+-- Build / refresh nozzles table for 1 Main + 1 Top RCS (updates CoM lever arms as fuel burns)
 local nozzles = {}
 local mainCap = 0.0
 local maxSingle = 0.0
 local W_FY = 1.0      -- axial thrust weight
 local W_TQ = 35.0     -- pitch/roll torque priority (must dominate!)
 
-for _, t in ipairs(rawList) do
-  local mt = tonumber(t.maxThrust) or 0
-  if mt > maxSingle then maxSingle = mt end
-  local pos = t.position  or { x = 0, y = 0, z = 0 }
-  local d   = t.direction or { x = 0, y = 0, z = 0 }
-  local qtr = t.torque    or cross(pos, d)
-  local isRcs = (tostring(t.type):find("rcs") ~= nil) or (t.nozzle ~= nil)
+local function rebuildNozzles(logDetails)
+  local rawList = thrusters.list()
+  if #rawList == 0 then return false end
+  local prevU = {}
+  for i = 1, #nozzles do prevU[nozzles[i].id] = nozzles[i].u end
+  nozzles = {}
+  mainCap = 0.0
+  maxSingle = 0.0
+  for _, t in ipairs(rawList) do
+    local mt = tonumber(t.maxThrust) or 0
+    if mt > maxSingle then maxSingle = mt end
+    local pos = t.position  or { x = 0, y = 0, z = 0 }
+    local d   = t.direction or { x = 0, y = 0, z = 0 }
+    local qtr = t.torque    or cross(pos, d)
+    local isRcs = (tostring(t.type):find("rcs") ~= nil) or (t.nozzle ~= nil)
 
-  if not isRcs and (d.y or 0) > 0.5 then
-    mainCap = mainCap + mt
+    if not isRcs and (d.y or 0) > 0.5 then
+      mainCap = mainCap + mt
+    end
+    if logDetails then
+      logLine(string.format("  NOZZLE id=%s type=%s rcs=%s maxT=%.1f pos=%s dir=%s trq=%s",
+        tostring(t.id), tostring(t.type), tostring(isRcs), mt, fmtVec(pos), fmtVec(d), fmtVec(qtr)))
+    end
+
+    local a2 = d.y or 0
+    local a4, a6 = qtr.x or 0, qtr.z or 0
+    local reg = isRcs and 0.02 or 1e-4
+    local denom = W_FY * (a2 * a2) + W_TQ * (a4 * a4 + a6 * a6) + reg
+    nozzles[#nozzles + 1] = {
+      id = t.id, isRcs = isRcs, maxT = mt,
+      a2 = a2, a4 = a4, a6 = a6,
+      reg = reg, invD = 1.0 / denom, u = prevU[t.id] or 0.0,
+    }
   end
-  logLine(string.format("  NOZZLE id=%s type=%s rcs=%s maxT=%.1f pos=%s dir=%s trq=%s",
-    tostring(t.id), tostring(t.type), tostring(isRcs), mt, fmtVec(pos), fmtVec(d), fmtVec(qtr)))
+  return true
+end
 
-  local a2 = d.y or 0
-  local a4, a6 = qtr.x or 0, qtr.z or 0
-  local reg = isRcs and 0.02 or 1e-4
-  local denom = W_FY * (a2 * a2) + W_TQ * (a4 * a4 + a6 * a6) + reg
-  nozzles[#nozzles + 1] = {
-    id = t.id, isRcs = isRcs, maxT = mt,
-    a2 = a2, a4 = a4, a6 = a6,
-    reg = reg, invD = 1.0 / denom, u = 0.0,
-  }
+if not rebuildNozzles(true) then
+  logLine("FATAL: thrusters.list() is empty!")
+  flushLog(); if logFile then logFile.close() end
+  error("No thrusters found on missile!")
 end
 
 local massScale = (rawMass0 > 500 and maxSingle > 0 and maxSingle < 5000) and 0.001 or 1.0
@@ -197,10 +208,12 @@ logLine("tick dt phase  | posX posY posZ | hDist | vx vy vz | attErr | fyLoc tLo
 flushLog()
 
 -- Fast SOR solver for (axial thrust fyLoc, pitch/roll torque txLoc, tzLoc)
-local function solveMissile(fyLoc, txLoc, tzLoc)
+-- When allowMain == false (e.g. during FLIP), main engine is strictly locked to 0!
+local function solveMissile(fyLoc, txLoc, tzLoc, allowMain)
   local r2, r4, r6 = -fyLoc, -txLoc, -tzLoc
   for i = 1, #nozzles do
     local n = nozzles[i]
+    if not allowMain and not n.isRcs then n.u = 0.0 end
     if n.u > 0 then
       r2 = r2 + n.a2 * n.u
       r4 = r4 + n.a4 * n.u
@@ -208,10 +221,10 @@ local function solveMissile(fyLoc, txLoc, tzLoc)
     end
   end
   local omega = 1.35
-  for _ = 1, 45 do
+  for _ = 1, 50 do
     for i = 1, #nozzles do
       local n = nozzles[i]
-      if n.maxT > 0 then
+      if n.maxT > 0 and (allowMain or n.isRcs) then
         local grad = W_FY * (n.a2 * r2) + W_TQ * (n.a4 * r4 + n.a6 * r6) + n.reg * n.u
         local uNew = n.u - omega * grad * n.invD
         if uNew < 0 then uNew = 0 elseif uNew > n.maxT then uNew = n.maxT end
@@ -293,6 +306,7 @@ local function flightLoop()
       if pos.y >= apogeeY - 12.0 then
         if hDist <= FLIP_DIST_H and hSpd < 14.0 then
           phase = "FLIP"
+          rebuildNozzles(true) -- refresh CoM lever arms after fuel burn!
         else
           phase = "CRUISE"
         end
@@ -302,6 +316,7 @@ local function flightLoop()
     elseif phase == "CRUISE" then
       if hDist <= FLIP_DIST_H and hSpd < 14.0 then
         phase = "FLIP"
+        rebuildNozzles(true) -- refresh CoM lever arms after fuel burn!
         logLine(string.format("%04d PHASE -> FLIP (pos=%s hDist=%.1f hSpd=%.1f)", tick, fmtVec(pos), hDist, hSpd))
         flushLog()
       end
@@ -391,7 +406,7 @@ local function flightLoop()
         az = (2.2 * missZ) / (tGo * tGo)
 
         -- Smoothly taper max tilt to 0 as we approach TERMINAL_LOCK_H (prevents sudden pitch jerks)
-        local taper = clamp((hAbove - TERMINAL_LOCK_H) / 70.0, 0.0, 1.0)
+        local taper = clamp((hAbove - TERMINAL_LOCK_H) / 45.0, 0.0, 1.0)
         local effMaxTilt = MAX_DIVE_TILT * taper
         local maxLatA = diveThrustA * math.tan(math.rad(effMaxTilt))
         local aMag = math.sqrt(ax*ax + az*az)
@@ -418,20 +433,34 @@ local function flightLoop()
       z = wz - upWorld.z * wAxial,
     }
 
-    -- During FLIP, use lighter damping while >45 deg away so it whips 180 deg fast at apex
-    local kdUse = KD_TILT
-    if phase == "FLIP" and attErrDeg > 45.0 then
-      kdUse = KD_TILT * 0.45
+    local torqueW
+    if phase == "FLIP" then
+      -- Cascade rate-limited flip controller: tracks desired pitch rate toward straight-down
+      -- while actively killing 100% of sideways tumble wPerp (no KP saturation!)
+      local attRad = math.sqrt(attErrW.x*attErrW.x + attErrW.y*attErrW.y + attErrW.z*attErrW.z)
+      local desRate = clamp(attRad * 1.8, 0.0, 1.8) -- rad/s (~103 deg/s max flip speed)
+      local desWx, desWy, desWz = 0.0, 0.0, 0.0
+      if attRad > 1e-4 then
+        local s = desRate / attRad
+        desWx, desWy, desWz = attErrW.x * s, attErrW.y * s, attErrW.z * s
+      end
+      local kRate = KD_TILT * 1.25
+      torqueW = {
+        x = clamp((desWx - wPerp.x) * kRate, -MAX_TORQUE, MAX_TORQUE),
+        y = clamp((desWy - wPerp.y) * kRate, -MAX_TORQUE, MAX_TORQUE),
+        z = clamp((desWz - wPerp.z) * kRate, -MAX_TORQUE, MAX_TORQUE),
+      }
+    else
+      torqueW = {
+        x = clamp(attErrW.x * KP_TILT - wPerp.x * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+        y = clamp(attErrW.y * KP_TILT - wPerp.y * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+        z = clamp(attErrW.z * KP_TILT - wPerp.z * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+      }
     end
-
-    local torqueW = {
-      x = clamp(attErrW.x * KP_TILT - wPerp.x * kdUse, -MAX_TORQUE, MAX_TORQUE),
-      y = clamp(attErrW.y * KP_TILT - wPerp.y * kdUse, -MAX_TORQUE, MAX_TORQUE),
-      z = clamp(attErrW.z * KP_TILT - wPerp.z * kdUse, -MAX_TORQUE, MAX_TORQUE),
-    }
     local tLoc = quatRotateInv(q, torqueW)
 
-    local thrustsMap, mSum, rSum = solveMissile(fyLoc, tLoc.x, tLoc.z)
+    local allowMain = (phase ~= "FLIP") and (fyLoc > 0.5)
+    local thrustsMap, mSum, rSum = solveMissile(fyLoc, tLoc.x, tLoc.z, allowMain)
     pcall(thrusters.setAll, thrustsMap)
 
     if tick <= MAX_LOG_TICKS then
