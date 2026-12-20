@@ -171,7 +171,6 @@ if not ship.isOnShip() then
   error("Cannon is not assembled as a ship!")
 end
 
-setFireState(false)
 pcall(thrusters.release)
 
 local function readPowerStatus()
