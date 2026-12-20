@@ -13,7 +13,7 @@
 --   - Clickable Quick-Action Buttons + Command Prompt
 -- ============================================================================
 
-local VERSION       = "5.4"
+local VERSION       = "5.5"
 local RADIO_CHANNEL = 77
 local RADIO_PIN     = 1      -- Signal 1: Radio Modem
 local YAW_PIN       = 2      -- Signal 2: Horizontal (Yaw) Controller
@@ -110,6 +110,7 @@ end
 local function classifyCtrl(dev)
   if type(dev) ~= "table" then return nil end
   if type(dev.setAngle) == "function" then return "ANGLE" end
+  if type(dev.rotate) == "function" and type(dev.isRunning) == "function" then return "GEAR" end
   if type(dev.setTargetSpeed) == "function" then return "SPEED" end
   return nil
 end
@@ -239,24 +240,60 @@ end
 
 local function setDishAngles(yawDeg, pitchDeg)
   if yawDeg ~= nil then
-    dish.yawCmd = yawDeg % 360
+    local targetY = yawDeg % 360
     if yawDev and yawKind == "ANGLE" then
+      dish.yawCmd = targetY
       local ok, err = pcall(yawDev.setAngle, dish.yawCmd)
       if not ok then logLine("YAW setAngle ERR: " .. tostring(err)); flushLog() end
+    elseif yawDev and yawKind == "GEAR" then
+      local okR, busy = pcall(yawDev.isRunning)
+      if okR and not busy then
+        local delta = wrap180(targetY - dish.yawCmd)
+        local steps = math.floor(math.abs(delta) + 0.5)
+        if steps >= 1 then
+          local dir = (delta >= 0) and 1 or -1
+          local ok, err = pcall(yawDev.rotate, steps, dir)
+          if ok then
+            dish.yawCmd = (dish.yawCmd + dir * steps) % 360
+          else
+            logLine("YAW rotate ERR: " .. tostring(err)); flushLog()
+          end
+        end
+      end
+    else
+      dish.yawCmd = targetY
     end
   end
   if pitchDeg ~= nil then
-    dish.pitchCmd = clamp(pitchDeg, PITCH_MIN_DEG, PITCH_MAX_DEG)
+    local targetP = clamp(pitchDeg, PITCH_MIN_DEG, PITCH_MAX_DEG)
     if pitchDev and pitchKind == "ANGLE" then
+      dish.pitchCmd = targetP
       local ok, err = pcall(pitchDev.setAngle, dish.pitchCmd)
       if not ok then logLine("PITCH setAngle ERR: " .. tostring(err)); flushLog() end
+    elseif pitchDev and pitchKind == "GEAR" then
+      local okR, busy = pcall(pitchDev.isRunning)
+      if okR and not busy then
+        local delta = targetP - dish.pitchCmd
+        local steps = math.floor(math.abs(delta) + 0.5)
+        if steps >= 1 then
+          local dir = (delta >= 0) and 1 or -1
+          local ok, err = pcall(pitchDev.rotate, steps, dir)
+          if ok then
+            dish.pitchCmd = clamp(dish.pitchCmd + dir * steps, PITCH_MIN_DEG, PITCH_MAX_DEG)
+          else
+            logLine("PITCH rotate ERR: " .. tostring(err)); flushLog()
+          end
+        end
+      end
+    else
+      dish.pitchCmd = targetP
     end
   end
 end
 
--- Initialize dish angles from current controller readings
-dish.yawCmd   = readCtrlAngle(yawDev, yawKind, 0.0)
-dish.pitchCmd = readCtrlAngle(pitchDev, pitchKind, 25.0)
+-- Initialize dish angles from current controller readings (GEAR starts at 0,0)
+dish.yawCmd   = (yawKind == "ANGLE") and readCtrlAngle(yawDev, yawKind, 0.0) or 0.0
+dish.pitchCmd = (pitchKind == "ANGLE") and readCtrlAngle(pitchDev, pitchKind, 25.0) or 0.0
 
 -- ---------- Theme ----------
 local isColor  = term.isColor and term.isColor() or false
@@ -578,10 +615,11 @@ local function dishTrackLoop()
         local goalYaw   = (dish.yawOffset   + dish.yawSign   * dish.lastBrgY) % 360.0
         local goalPitch = clamp(dish.pitchOffset + dish.pitchSign * dish.lastBrgP, PITCH_MIN_DEG, PITCH_MAX_DEG)
 
-        if yawKind == "ANGLE" or pitchKind == "ANGLE" then
+        if yawKind == "ANGLE" or pitchKind == "ANGLE" or yawKind == "GEAR" or pitchKind == "GEAR" then
           local dY = math.abs(wrap180(goalYaw - dish.yawCmd))
           local dP = math.abs(goalPitch - dish.pitchCmd)
-          if dY > 0.5 or dP > 0.5 then
+          local thresh = (yawKind == "GEAR" or pitchKind == "GEAR") and 2.0 or 0.5
+          if dY > thresh or dP > thresh then
             setDishAngles(goalYaw, goalPitch)
           end
         end
@@ -606,7 +644,7 @@ local function dishTrackLoop()
           if dish.scanYaw < 35.0 then
             dish.scanIdx = (dish.scanIdx % #dish.scanPitches) + 1
           end
-          if yawKind == "ANGLE" or pitchKind == "ANGLE" then
+          if yawKind == "ANGLE" or pitchKind == "ANGLE" or yawKind == "GEAR" or pitchKind == "GEAR" then
             setDishAngles(dish.scanYaw, dish.scanPitches[dish.scanIdx])
           end
           if yawDev and yawKind == "SPEED" then pcall(yawDev.setTargetSpeed, 16) end
@@ -775,6 +813,10 @@ local function inputLoop()
         else
           setStatus("Usage: offy <deg> (e.g. 0, 90, 180, -90)", C_YELLOW)
         end
+      elseif c == "zero" then
+        dish.yawCmd = 0.0
+        dish.pitchCmd = 0.0
+        setStatus("Dish zeroed at current pos (Y=0 P=0)", C_GREEN)
       elseif c == "offp" then
         local d = tonumber(p[2])
         if d then
