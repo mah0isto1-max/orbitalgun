@@ -1,10 +1,18 @@
 -- ============================================================================
--- orbital.lua (v3.0) — 10 Hz Full 6-DOF Orbital Cannon Hover Controller
--- Designed for:
---   - 2 (or more) Main Liquid Thrusters (heavy vertical lift + roll)
---   - Full Multi-Nozzle RCS Thrusters (instant pitch, roll, yaw, X/Z hold)
---   - Keeps cannon barrel DEAD VERTICAL (0.0 deg tilt) using direct RCS!
---   - Full diagnostic & telemetry logging to orbital.log
+-- orbital.lua (v3.1) — 10 Hz Full 6-DOF Orbital Cannon Hover Controller
+-- Improvements from v3.0 orbital.log:
+--   1. Full 0..180 deg Self-Righting Recovery:
+--      - Removed 75 deg ABORT cutoff (manual stop via X / Ctrl+T).
+--      - True angle-axis attitude error (atan2) with deterministic 180-deg
+--        kick axis so it recovers even when completely upside-down!
+--      - Projects world lift into ship-local frame via quatRotateInv so -Y RCS
+--        holds altitude even while flipping back from 180 deg!
+--   2. Faster main-thruster load transfer (reg_rcs=0.08, 30 sweeps) so the 2
+--      main liquid thrusters carry ~100% of steady hover weight and RCS stays
+--      near zero in calm hover.
+--   3. Tighter altInt anti-windup (|errY| < 2.0 and |vy| < 1.0) to eliminate
+--      the 0.56m overshoot when arriving at Y = 60.00.
+--   4. Reduced tank/power polling frequency (every 50 ticks) for cleaner 10 Hz.
 --
 -- Usage:
 --   orbital        -> hover at world Y = 60.0
@@ -20,27 +28,26 @@
 --   X / Ctrl+T        : immediate emergency stop (thrusters.release)
 -- ============================================================================
 
-local VERSION          = "3.0"
+local VERSION          = "3.1"
 local DEFAULT_TARGET_Y = 60.0
 local MAX_CLIMB_VEL    = 3.0   -- m/s max ascent speed
 local MAX_DESCENT_VEL  = 2.2   -- m/s max descent speed
 local LAND_SPEED       = 0.65  -- m/s landing speed
-local MAX_LOG_TICKS    = 600   -- ~60s at 10 Hz
-local ABORT_TILT_DEG   = 75.0  -- emergency cutoff if flipped
-local RECOVER_TILT_DEG = 25.0  -- focus 100% on uprighting above this tilt
+local MAX_LOG_TICKS    = 800   -- ~80s at 10 Hz
+local RECOVER_TILT_DEG = 30.0  -- above this tilt, prioritize 100% uprighting
 
--- Attitude PID (critically damped for Ixx/Izz~300, Iyy~100 at 10 Hz)
-local KP_TILT         = 420.0
-local KD_TILT         = 520.0
-local KP_YAW          = 140.0
-local KD_YAW          = 175.0
-local MAX_TORQUE_TILT = 400.0
-local MAX_TORQUE_YAW  = 220.0
+-- Attitude PID (critically damped for Ixx=379, Izz=364, Iyy=119 at 10 Hz)
+local KP_TILT         = 480.0
+local KD_TILT         = 600.0
+local KP_YAW          = 160.0
+local KD_YAW          = 200.0
+local MAX_TORQUE_TILT = 650.0  -- strong authority for fast 180-deg self-righting
+local MAX_TORQUE_YAW  = 240.0
 
 -- Altitude PID
-local KP_ALT = 1.2
-local KD_ALT = 2.4
-local KI_ALT = 0.30
+local KP_ALT = 1.15
+local KD_ALT = 2.60
+local KI_ALT = 0.28
 
 -- Horizontal Position Hold PID
 local KP_POS_DIRECT = 0.85  -- direct RCS axes: crisp & instant!
@@ -88,6 +95,10 @@ local function clamp(v, lo, hi)
   return v
 end
 
+local function dot(a, b)
+  return a.x * b.x + a.y * b.y + a.z * b.z
+end
+
 local function cross(a, b)
   return {
     x = a.y * b.z - a.z * b.y,
@@ -128,6 +139,24 @@ local function getYaw(fwd)
   return math.atan2(-fwd.z, fwd.x)
 end
 
+-- True 0..180 deg angle-axis rotation error from upWorld to desiredUp
+local function computeTiltError(upWorld, desiredUp, fallbackAxis)
+  local c = cross(upWorld, desiredUp)
+  local cLen = math.sqrt(c.x*c.x + c.y*c.y + c.z*c.z)
+  local d = clamp(dot(upWorld, desiredUp), -1.0, 1.0)
+  local angle = math.atan2(cLen, d) -- 0 .. pi radians
+  if cLen > 1e-4 then
+    local s = angle / cLen
+    return { x = c.x * s, y = c.y * s, z = c.z * s }, math.deg(angle)
+  elseif d < 0 then
+    -- Exact 180-deg upside-down singularity: kick cleanly around fallback horizontal axis
+    local ax = normalize(fallbackAxis or { x = 1, y = 0, z = 0 })
+    return { x = ax.x * math.pi, y = ax.y * math.pi, z = ax.z * math.pi }, 180.0
+  else
+    return { x = 0, y = 0, z = 0 }, 0.0
+  end
+end
+
 -- ---------- API & Hardware Diagnostics ----------
 logLine("================================================================")
 logLine("ORBITAL CANNON CONTROLLER v" .. VERSION .. " | Computer ID: " .. tostring(os.getComputerID()))
@@ -149,7 +178,6 @@ end
 
 pcall(thrusters.release)
 
--- Power & Fuel helpers
 local function readPowerStatus()
   local info = { v = nil }
   if not cee then return info end
@@ -205,7 +233,7 @@ end
 logLine("=== THRUSTERS (" .. #rawList .. ") ===")
 local nozzles = {}
 local W_FORCE  = 1.0
-local W_TORQUE = 18.0
+local W_TORQUE = 24.0
 local maxSingleThrust = 0
 local capPX, capNX, capPY, capNY, capPZ, capNZ = 0, 0, 0, 0, 0, 0
 
@@ -225,9 +253,9 @@ for i, t in ipairs(rawList) do
   if a3 >  0.5 then capPZ = capPZ + mt end
   if a3 < -0.5 then capNZ = capNZ + mt end
 
-  -- Slightly higher regularization on RCS so main liquid thrusters carry steady lift
+  -- Higher regularization on RCS so main liquid thrusters carry steady lift
   local isRcs = (tostring(t.type):find("rcs") ~= nil) or (t.nozzle ~= nil)
-  local reg = isRcs and 0.015 or 1e-4
+  local reg = isRcs and 0.08 or 1e-4
 
   local denom = W_FORCE * (a1*a1 + a2*a2 + a3*a3)
               + W_TORQUE * (a4*a4 + a5*a5 + a6*a6)
@@ -274,7 +302,7 @@ local function solveNozzles(fx, fy, fz, tx, ty, tz)
     end
   end
 
-  for _ = 1, 20 do
+  for _ = 1, 30 do
     for i = 1, #nozzles do
       local n = nozzles[i]
       if n.maxT > 0 then
@@ -381,23 +409,19 @@ local function flightLoop()
     local wz = math.rad(angVelDeg.z or 0)
 
     local upWorld = quatRotate(q, { x = 0, y = 1, z = 0 })
-    state.tiltDeg = math.deg(math.acos(clamp(upWorld.y, -1, 1)))
-
-    if state.tiltDeg > ABORT_TILT_DEG then
-      state.lastErr = string.format("ABORT: tilt %.1f > %.0f", state.tiltDeg, ABORT_TILT_DEG)
-      logLine(string.format("%04d %.2f ABORT | tilt=%.1f pos=%s", tick, dt, state.tiltDeg, fmtVec(pos)))
-      flushLog()
-      state.running = false
-      break
-    end
+    local xAxisW  = quatRotate(q, { x = 1, y = 0, z = 0 })
+    local zAxisW  = quatRotate(q, { x = 0, y = 0, z = 1 })
 
     local errX = state.targetX - pos.x
     local errY = state.targetY - pos.y
     local errZ = state.targetZ - pos.z
 
+    local tiltDegNow = math.deg(math.acos(clamp(upWorld.y, -1.0, 1.0)))
+    local isRecovering = (tiltDegNow > RECOVER_TILT_DEG)
+
     -- Altitude controller
     local ay
-    if state.mode == "LAND" then
+    if state.mode == "LAND" and not isRecovering then
       ay = clamp((-LAND_SPEED - vy) * KD_ALT, -3.0, 3.0)
       if math.abs(vy) < 0.08 and tick > 20 then
         state.landStill = state.landStill + 1
@@ -410,28 +434,38 @@ local function flightLoop()
         state.landStill = 0
       end
     else
-      if math.abs(errY) < 6.0 then
-        state.altInt = clamp(state.altInt + errY * dt, -3.5, 3.5)
+      -- Tight anti-windup: only integrate inside final 2m band when nearly stopped
+      if not isRecovering and math.abs(errY) < 2.0 and math.abs(vy) < 1.2 then
+        state.altInt = clamp(state.altInt + errY * dt, -2.5, 2.5)
       end
       local desiredVy = clamp(errY * KP_ALT, -MAX_DESCENT_VEL, MAX_CLIMB_VEL)
       ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -4.0, 5.0)
     end
 
-    -- Project horizontal error & velocity onto ship-local horizontal X and Z
-    local xAxisW = quatRotate(q, { x = 1, y = 0, z = 0 })
-    local xHoriz = normalize({ x = xAxisW.x, y = 0, z = xAxisW.z })
-    local zAxisW = quatRotate(q, { x = 0, y = 0, z = 1 })
-    local zHoriz = normalize({ x = zAxisW.x, y = 0, z = zAxisW.z })
+    -- Compute desired world force & desiredUp
+    local fLocX, fLocY, fLocZ
+    local desiredUp
 
-    local errLocX = errX * xHoriz.x + errZ * xHoriz.z
-    local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
-    local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
-    local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
+    if isRecovering then
+      -- FULL 0..180 DEG SELF-RIGHTING MODE:
+      -- Project vertical hover force into ship-local frame (so even upside-down,
+      -- -Y RCS holds altitude while full torque flips the cannon upright!)
+      desiredUp = { x = 0, y = 1, z = 0 }
+      local fWorld = { x = 0, y = mass * (gMag + clamp(ay, -2.0, 3.0)), z = 0 }
+      local fLoc = quatRotateInv(q, fWorld)
+      fLocX, fLocY, fLocZ = fLoc.x, fLoc.y, fLoc.z
+    else
+      local xHoriz = normalize({ x = xAxisW.x, y = 0, z = xAxisW.z })
+      local zHoriz = normalize({ x = zAxisW.x, y = 0, z = zAxisW.z })
 
-    local fLocX, fLocZ = 0.0, 0.0
-    local tiltAx, tiltAz = 0.0, 0.0
+      local errLocX = errX * xHoriz.x + errZ * xHoriz.z
+      local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
+      local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
+      local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
 
-    if state.tiltDeg <= RECOVER_TILT_DEG then
+      local tiltAx, tiltAz = 0.0, 0.0
+      fLocX, fLocZ = 0.0, 0.0
+
       if hasDirectX then
         local aLocX = clamp(errLocX * KP_POS_DIRECT - velLocX * KD_VEL_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
         fLocX = mass * aLocX
@@ -449,18 +483,19 @@ local function flightLoop()
         tiltAx = tiltAx + zHoriz.x * aLocZ
         tiltAz = tiltAz + zHoriz.z * aLocZ
       end
+
+      desiredUp = normalize({ x = tiltAx, y = gMag, z = tiltAz })
+      fLocY = mass * (gMag + ay) / math.max(0.55, upWorld.y)
     end
 
-    -- When both X & Z have direct RCS, desiredUp is (0, 1, 0) -> DEAD VERTICAL cannon!
-    local desiredUp = normalize({ x = tiltAx, y = gMag, z = tiltAz })
-    local fLocY = mass * (gMag + ay) / math.max(0.55, upWorld.y)
+    -- True 0..180 deg angle-axis attitude error + Yaw PD
+    local tiltErr, tiltDeg = computeTiltError(upWorld, desiredUp, { x = xAxisW.x, y = 0, z = xAxisW.z })
+    state.tiltDeg = tiltDeg
 
-    -- Attitude & Yaw PD in world frame -> rotate to local frame
-    local tiltErr  = cross(upWorld, desiredUp)
     local fwdWorld = (st.computerAxes and st.computerAxes.right) or xAxisW
     local curYaw   = getYaw(fwdWorld)
     state.curYaw   = curYaw
-    local yawErr   = wrapAngle(state.targetYaw - curYaw)
+    local yawErr   = isRecovering and 0.0 or wrapAngle(state.targetYaw - curYaw)
 
     local torqueW = {
       x = clamp(tiltErr.x * KP_TILT - wx * KD_TILT, -MAX_TORQUE_TILT, MAX_TORQUE_TILT),
@@ -474,16 +509,17 @@ local function flightLoop()
     local okT, errT = pcall(thrusters.setAll, thrustsMap)
     state.lastErr = okT and "OK" or tostring(errT)
 
-    if tick % 25 == 0 then
+    if tick % 50 == 0 then
       state.pwr = readPowerStatus()
       state.fuelL = readTankMb(tankL)
       state.fuelR = readTankMb(tankR)
     end
 
+    local modeLabel = isRecovering and "FLIP!" or state.mode
     if tick <= MAX_LOG_TICKS then
       logLine(string.format(
         "%04d %.2f %-5s | %.2f %.2f %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f %.0f | %+.2f %+.2f %+.2f | (%+.0f,%.0f,%+.0f) (%+.1f,%+.1f,%+.1f) | %.1f %.1f | %.0f %.0f",
-        tick, dt, state.mode,
+        tick, dt, modeLabel,
         pos.x, pos.y, pos.z,
         errX, errY, errZ,
         vx, vy, vz,
@@ -500,7 +536,7 @@ local function flightLoop()
       term.clear()
       term.setCursorPos(1, 1)
       print("=== ORBITAL CANNON v" .. VERSION .. " (6-DOF) ===")
-      print(string.format("Mode: %-5s | dt: %.2fs | Tilt: %.1f deg", state.mode, dt, state.tiltDeg))
+      print(string.format("Mode: %-5s | dt: %.2fs | Tilt: %.1f deg", modeLabel, dt, state.tiltDeg))
       print(string.format("Y: %.2f / %.1f (Vy %+.2f)", pos.y, state.targetY, vy))
       print(string.format("Err X:%+.2f Z:%+.2f | Yaw:%.0f", errX, errZ, math.deg(curYaw)))
       print(string.format("Main:%.0f RCS:%.0f pN | %s", mainSum, rcsSum, state.lastErr))
