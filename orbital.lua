@@ -1,23 +1,20 @@
 -- ============================================================================
--- orbital.lua (v4.1) — 10 Hz 6-DOF Orbital Cannon
--- New in v4.1:
---   1. Auto-Turn Yaw into Flight Direction:
---      - Smoothly rotates front of the craft toward the movement direction
---        whenever flying horizontally (hDist > 2.5m) instead of flying sideways!
---   2. Precision Bottom-Lidar Landing ONLY on Red Wool (`minecraft:red_wool`):
---      - Press [L] -> enters LAND_SEARCH: scans ground with Pin 3 Lidar for
---        `minecraft:red_wool`, averages the pad center (padX, padZ), flies
---        directly over the center until aligned (hDist < 0.40m, tilt < 2 deg).
---      - Enters LAND: fast descent (4.0 m/s) above 10m AGL, then smoothly
---        slows down below 10m AGL (2.0 -> 0.50 m/s) using Pin 3 Lidar AGL.
---      - Cuts engines immediately on touchdown via Lidar distance (<= 0.35m)
---        since Lidar is flush with the bottom of the craft!
---      - Never lands if no red wool is detected; pauses descent if drifted off.
---   3. Wider/tighter player lock cone (26 deg, 512 rays) for uninterrupted follow.
+-- orbital.lua (v4.3) — 10 Hz 6-DOF Orbital Cannon (Dual Lidar Pin 3 + Pin 4)
+-- New in v4.3:
+--   1. Dual Lidar / Sensor Fusion on Signal 3 AND Signal 4:
+--      - Automatically discovers & logs sensors on both Pin 3 and Pin 4.
+--      - Player tracking scans with the best-aimed / all connected sensors.
+--      - Red Wool landing fuses raycast (min clearance) and unique wool blocks
+--        from all downward Lidars so the cannon barrel never blinds the pad!
+--   2. Inertia-Adaptive Attitude PID + Anti-Oscillation Horizontal Cap:
+--      - Auto-scales KP_TILT/KD_TILT/KP_YAW/KD_YAW from ship.getInertiaTensor()
+--        so adding blocks/lidars never causes underdamped tilt oscillations.
+--      - 2D-vector horizontal acceleration cap (2.6 m/s^2) + tilt-priority
+--        scaling eliminates the ±4m / 15-deg oscillation seen in v4.2.
 --
 -- Controls:
 --   F                 : toggle Player Follow (TRACK/SRCH <-> HOVER)
---   L                 : precision land on Red Wool pad (via Pin 3 Lidar)
+--   L                 : precision land on Red Wool pad (via Pin 3 & 4 Lidars)
 --   Space / LeftShift : +1m / -1m target altitude
 --   PageUp / PageDown : +5m / -5m target altitude
 --   Q / E             : manual Yaw left / right (15 deg)
@@ -25,10 +22,10 @@
 --   X / Ctrl+T        : immediate emergency stop (thrusters.release)
 -- ============================================================================
 
-local VERSION           = "4.2"
-local SENSOR_PIN        = 3     -- Signal 3: Bottom Lidar (4 blocks above barrel tip!)
+local VERSION           = "4.3"
+local SENSOR_PINS       = { 3, 4 } -- Signal 3 & Signal 4: Lidars / Radar
 local LAND_BLOCK_ID     = "minecraft:red_wool"
-local LIDAR_BOTTOM_OFF  = 4.0   -- blocks of cannon barrel extending BELOW the Lidar
+local LIDAR_BOTTOM_OFF  = 4.0   -- blocks of cannon barrel extending BELOW the Lidars
 local DEFAULT_TARGET_Y  = 35.0  -- default hover/follow altitude (world Y)
 local MAX_CLIMB_VEL     = 3.5   -- m/s max ascent speed
 local MAX_DESCENT_VEL   = 2.8   -- m/s normal descent speed
@@ -36,7 +33,7 @@ local LAND_FAST_SPEED   = 4.5   -- m/s fast descent above 18m clearance
 local LAND_SLOW_CLEAR   = 18.0  -- m clearance (15-20 blocks) to begin slow descent
 local LAND_TOUCH_CLEAR  = 0.35  -- m clearance cutoff for immediate engine stop
 local MAX_FOLLOW_SPEED  = 10.0  -- m/s max horizontal follow speed
-local BRAKE_DECEL       = 3.5   -- m/s^2 horizontal braking decel
+local BRAKE_DECEL       = 2.2   -- m/s^2 horizontal braking decel (matches MAX_DIRECT_A)
 local YAW_TURN_RATE     = math.rad(100.0) -- rad/s max auto-turn yaw rate
 local LOST_TIMEOUT      = 3.0   -- seconds without player hit before wide search
 local MAX_LOG_TICKS     = 1000  -- ~100s at 10 Hz (LAND always logged!)
@@ -45,7 +42,7 @@ local MAX_LOG_TICKS     = 1000  -- ~100s at 10 Hz (LAND always logged!)
 local RECOVER_ENTER_DEG = 30.0
 local RECOVER_EXIT_DEG  = 12.0
 
--- Attitude PID (critically damped for Ixx~422, Izz~398, Iyy~130 at 10 Hz)
+-- Attitude PID defaults (auto-scaled from ship inertia tensor at startup!)
 local KP_TILT         = 480.0
 local KD_TILT         = 600.0
 local KP_YAW          = 160.0
@@ -59,9 +56,9 @@ local KD_ALT = 2.60
 local KI_ALT = 0.28
 
 -- Horizontal Velocity/Position Control (direct 6-DOF RCS, 0 deg tilt!)
-local KP_POS_SPEED = 1.20
-local KV_DIRECT    = 2.20
-local MAX_DIRECT_A = 4.20
+local KP_POS_SPEED = 1.10
+local KV_DIRECT    = 1.85
+local MAX_DIRECT_A = 2.60
 local KP_POS_TILT  = 0.35
 local KD_VEL_TILT  = 1.60
 local MAX_TILT_A   = 1.20
@@ -204,47 +201,62 @@ local function readTankMb(tank)
   return nil
 end
 
--- Inspect Signal 3 Sensor (Lidar or Radar)
-local sensorDev = nil
-local sensorKind = "NONE" -- "LIDAR" | "RADAR" | "NONE"
-local lidarMaxRange = 64.0
-local lidarMaxAngle = 90.0
-local lidarMaxRays  = 4096
+-- Inspect Signal 3 & Signal 4 Sensors (Lidars / Radar)
+local sensors = {}
+local downLidars = {}
 
 if cee then
-  local okHP, hasP = pcall(cee.hasPeripheral, SENSOR_PIN)
-  local okPT, pType = pcall(cee.getPeripheralType, SENSOR_PIN)
-  logLine(string.format("PIN %d SENSOR: hasPeriph=%s type=%s",
-    SENSOR_PIN, tostring(okHP and hasP), tostring(okPT and pType)))
-  if okHP and hasP then
-    local okG, dev = pcall(cee.getPeripheral, SENSOR_PIN)
-    if okG and type(dev) == "table" then
-      sensorDev = dev
-      if type(dev.scan) == "function" then
-        sensorKind = "LIDAR"
-        local okR, mr = pcall(dev.getMaxRange)
-        local okA, ma = pcall(dev.getMaxAngle)
-        local okN, mn = pcall(dev.getMaxScanRays)
-        local okD, ld = pcall(dev.getDirection, "local")
-        if okR and tonumber(mr) then lidarMaxRange = tonumber(mr) end
-        if okA and tonumber(ma) then lidarMaxAngle = tonumber(ma) end
-        if okN and tonumber(mn) then lidarMaxRays  = tonumber(mn) end
-        logLine(string.format("  LIDAR specs: maxRange=%.1f maxAngle=%.1f maxRays=%d dirLocal=%s",
-          lidarMaxRange, lidarMaxAngle, lidarMaxRays, okD and fmtVec(ld) or "nil"))
-      elseif type(dev.getTracks) == "function" then
-        sensorKind = "RADAR"
-        logLine("  RADAR detected on Pin " .. SENSOR_PIN)
+  for _, pin in ipairs(SENSOR_PINS) do
+    local okHP, hasP = pcall(cee.hasPeripheral, pin)
+    local okPT, pType = pcall(cee.getPeripheralType, pin)
+    logLine(string.format("PIN %d SENSOR: hasPeriph=%s type=%s",
+      pin, tostring(okHP and hasP), tostring(okPT and pType)))
+    if okHP and hasP then
+      local okG, dev = pcall(cee.getPeripheral, pin)
+      if okG and type(dev) == "table" then
+        if type(dev.scan) == "function" then
+          local mr, ma, mn = 64.0, 90.0, 4096
+          local okR, rVal = pcall(dev.getMaxRange)
+          local okA, aVal = pcall(dev.getMaxAngle)
+          local okN, nVal = pcall(dev.getMaxScanRays)
+          local okD, ld   = pcall(dev.getDirection, "local")
+          if okR and tonumber(rVal) then mr = tonumber(rVal) end
+          if okA and tonumber(aVal) then ma = tonumber(aVal) end
+          if okN and tonumber(nVal) then mn = tonumber(nVal) end
+          local dirL = (okD and type(ld) == "table") and ld or { x = 0, y = -1, z = 0 }
+          local isDown = ((dirL.y or 0) < -0.5)
+          local sObj = {
+            pin = pin, kind = "LIDAR", dev = dev,
+            maxRange = mr, maxAngle = ma, maxRays = mn,
+            dirLocal = dirL, isDown = isDown,
+          }
+          sensors[#sensors + 1] = sObj
+          if isDown then downLidars[#downLidars + 1] = sObj end
+          logLine(string.format("  PIN %d LIDAR: maxRange=%.1f maxAngle=%.1f maxRays=%d dirLocal=%s down=%s",
+            pin, mr, ma, mn, fmtVec(dirL), tostring(isDown)))
+        elseif type(dev.getTracks) == "function" then
+          sensors[#sensors + 1] = { pin = pin, kind = "RADAR", dev = dev }
+          logLine("  PIN " .. pin .. " RADAR detected")
+        end
       end
     end
   end
 end
 
+if #downLidars == 0 then
+  for _, s in ipairs(sensors) do
+    if s.kind == "LIDAR" then downLidars[#downLidars + 1] = s end
+  end
+end
+
+local sensorKind = (#sensors > 0) and (string.format("%dx%s", #sensors, sensors[1].kind)) or "NONE"
+
 do
   local pwr = readPowerStatus()
   local aL = readTankMb(tankL)
   local aR = readTankMb(tankR)
-  logLine(string.format("CEE V=%.2f | FUEL0 L=%s mB R=%s mB | SENSOR=%s",
-    pwr.v or -1, tostring(aL), tostring(aR), sensorKind))
+  logLine(string.format("CEE V=%.2f | FUEL0 L=%s mB R=%s mB | SENSORS=%d (downLidars=%d)",
+    pwr.v or -1, tostring(aL), tostring(aR), #sensors, #downLidars))
 end
 
 -- ---------- Ship & Thrusters Dump ----------
@@ -259,8 +271,20 @@ logLine(string.format("rawMass=%.4f gravity=%s pos0=%s quat0=%s",
   rawMass0, fmtVec(grav0), fmtVec(p0), fmtQuat(q0)))
 if ship.getInertiaTensor then
   local okI, inertia = pcall(ship.getInertiaTensor)
-  if okI and inertia then
+  if okI and type(inertia) == "table" then
     logLine("inertia=" .. textutils.serialize(inertia):gsub("\n", " "))
+    local ixx = (type(inertia[1]) == "table" and tonumber(inertia[1][1])) or 420
+    local iyy = (type(inertia[2]) == "table" and tonumber(inertia[2][2])) or 130
+    local izz = (type(inertia[3]) == "table" and tonumber(inertia[3][3])) or 420
+    local iTilt = math.max(ixx, izz)
+    KP_TILT         = clamp(1.05 * iTilt, 350.0, 950.0)
+    KD_TILT         = clamp(1.45 * iTilt, 450.0, 1250.0)
+    MAX_TORQUE_TILT = clamp(1.25 * iTilt, 550.0, 1100.0)
+    KP_YAW          = clamp(1.25 * iyy,   120.0, 350.0)
+    KD_YAW          = clamp(1.60 * iyy,   160.0, 450.0)
+    MAX_TORQUE_YAW  = clamp(2.00 * iyy,   200.0, 500.0)
+    logLine(string.format("AUTO-PID (Ixx=%.1f Iyy=%.1f Izz=%.1f): KP_T=%.0f KD_T=%.0f MAX_T=%.0f | KP_Y=%.0f KD_Y=%.0f",
+      ixx, iyy, izz, KP_TILT, KD_TILT, MAX_TORQUE_TILT, KP_YAW, KD_YAW))
   end
 end
 
@@ -274,7 +298,7 @@ end
 
 local nozzles = {}
 local W_FORCE  = 1.0
-local W_TORQUE = 24.0
+local W_TORQUE = 40.0
 local maxSingleThrust = 0
 local capPX, capNX, capPY, capNY, capPZ, capNZ = 0, 0, 0, 0, 0, 0
 
@@ -421,76 +445,106 @@ logLine(string.format("=== FLIGHT START | target=(%.2f, %.2f, %.2f) | follow=%s 
 logLine("tick dt mode | posX posY posZ | errX errY errZ | vx vy vz | tilt yaw | fLoc(x,y,z) tLoc(x,y,z) | ferr terr | main rcs | info")
 flushLog()
 
--- ---------- Parallel Sensor Coroutine (Signal 3 Lidar / Radar) ----------
+-- ---------- Parallel Sensor Coroutine (Dual Lidars on Signal 3 & 4) ----------
 local function sensorLoop()
+  local rayErrLogged = false
   while state.running do
     local now = os.clock()
     local pos = state.curPos
 
-    if sensorDev and not state.recovering then
+    if #sensors > 0 and not state.recovering then
       -- === MODE A: LANDING / SEARCHING FOR RED WOOL ===
       if state.mode == "LAND_SEARCH" or state.mode == "LAND" then
-        if sensorKind == "LIDAR" then
-          -- 1) Straight-down single raycast for exact AGL & block check
-          local okRay, hit = pcall(sensorDev.raycast, {
-            range    = math.min(64.0, lidarMaxRange),
-            blocks   = true,
-            entities = false,
-            players  = false,
-            ownShip  = false,
-          })
-          if okRay and type(hit) == "table" and hit.distance then
-            state.agl = tonumber(hit.distance)
-            state.clearance = state.agl - LIDAR_BOTTOM_OFF
-            state.belowBlock = (hit.block and hit.block.id) or tostring(hit.type or "")
+        if #downLidars > 0 then
+          -- 1) Straight-down raycast on ALL downward Lidars -> take min distance (safest!)
+          local bestAgl = nil
+          local bestBlock = nil
+          local sawWoolBelow = false
+          for _, s in ipairs(downLidars) do
+            local okRay, hit = pcall(s.dev.raycast, {
+              range    = math.min(64.0, s.maxRange),
+              blocks   = true,
+              entities = false,
+              players  = false,
+              ownShip  = false,
+            })
+            if okRay and type(hit) == "table" and hit.distance then
+              local d = tonumber(hit.distance)
+              local bid = (hit.block and hit.block.id) or tostring(hit.type or "")
+              if bid == LAND_BLOCK_ID then sawWoolBelow = true end
+              if d and (not bestAgl or d < bestAgl) then
+                bestAgl = d
+                bestBlock = bid
+              end
+            elseif not okRay and not rayErrLogged then
+              rayErrLogged = true
+              logLine(string.format("RAYCAST ERR (pin %d): %s", s.pin, tostring(hit)))
+              flushLog()
+            end
+          end
+
+          if bestAgl then
+            state.agl = bestAgl
+            state.clearance = bestAgl - LIDAR_BOTTOM_OFF
+            state.belowBlock = sawWoolBelow and LAND_BLOCK_ID or bestBlock
           else
             state.agl = nil
             state.clearance = nil
             state.belowBlock = nil
           end
 
-          -- 2) Scan for red wool pad center (narrow high-density zoom once found!)
+          -- 2) Scan with ALL downward Lidars and merge unique red_wool block centers!
           local padDistH = (state.padX and state.padZ)
             and math.sqrt((state.padX - pos.x)^2 + (state.padZ - pos.z)^2) or 999
-          local scanAngle = (state.padFound and padDistH < 3.0) and 22.0 or 75.0
-          local scanRays  = (state.padFound and padDistH < 3.0) and 512 or 1024
-          local okS, hits = pcall(sensorDev.scan, {
-            range    = math.min(64.0, lidarMaxRange),
-            angle    = math.min(scanAngle, lidarMaxAngle),
-            rays     = math.min(scanRays, lidarMaxRays),
-            blocks   = true,
-            entities = false,
-            players  = false,
-            ownShip  = false,
-            include  = { LAND_BLOCK_ID },
-          })
-          state.scanCount = state.scanCount + 1
-          if okS and type(hits) == "table" then
-            -- Collect unique red_wool block centers to avoid ray-density bias!
-            local woolBlocks = {}
-            local closest = nil
-            local closestD2 = math.huge
-            for _, h in ipairs(hits) do
-              local bid = h.block and h.block.id
-              if bid == LAND_BLOCK_ID and h.position then
-                local bx = math.floor(h.position.x) + 0.5
-                local by = math.floor(h.position.y) + 1.0
-                local bz = math.floor(h.position.z) + 0.5
-                local key = bx .. "," .. bz
-                if not woolBlocks[key] then
-                  woolBlocks[key] = { x = bx, y = by, z = bz }
-                end
-                local dx, dz = bx - pos.x, bz - pos.z
-                local d2 = dx*dx + dz*dz
-                if d2 < closestD2 then
-                  closestD2 = d2
-                  closest = { x = bx, y = by, z = bz }
+          local scanAngle = (state.padFound and padDistH < 3.0) and 24.0 or 75.0
+          local scanRays  = (state.padFound and padDistH < 3.0) and 384 or 768
+
+          local woolBlocks = {}
+          local closest = nil
+          local closestD2 = math.huge
+          local anyScanOk = false
+          local lastErrMsg = nil
+
+          for _, s in ipairs(downLidars) do
+            local okS, hits = pcall(s.dev.scan, {
+              range    = math.min(64.0, s.maxRange),
+              angle    = math.min(scanAngle, s.maxAngle),
+              rays     = math.min(scanRays, s.maxRays),
+              blocks   = true,
+              entities = false,
+              players  = false,
+              ownShip  = false,
+              include  = { LAND_BLOCK_ID },
+            })
+            state.scanCount = state.scanCount + 1
+            if okS and type(hits) == "table" then
+              anyScanOk = true
+              for _, h in ipairs(hits) do
+                local bid = h.block and h.block.id
+                if bid == LAND_BLOCK_ID and h.position then
+                  local bx = math.floor(h.position.x) + 0.5
+                  local by = math.floor(h.position.y) + 1.0
+                  local bz = math.floor(h.position.z) + 0.5
+                  local key = bx .. "," .. bz
+                  if not woolBlocks[key] then
+                    woolBlocks[key] = { x = bx, y = by, z = bz }
+                  end
+                  local dx, dz = bx - pos.x, bz - pos.z
+                  local d2 = dx*dx + dz*dz
+                  if d2 < closestD2 then
+                    closestD2 = d2
+                    closest = { x = bx, y = by, z = bz }
+                  end
                 end
               end
+            else
+              lastErrMsg = string.format("P%d:%s", s.pin, tostring(hits))
             end
+          end
 
+          if anyScanOk then
             if closest then
-              -- Exact bounding-box center of all red wool blocks in this pad cluster!
+              -- Exact bounding-box center of all red wool blocks merged from all Lidars!
               local minX, maxX = closest.x, closest.x
               local minZ, maxZ = closest.z, closest.z
               local cnt = 0
@@ -509,7 +563,8 @@ local function sensorLoop()
                 local cy = closest.y
                 local cz = 0.5 * (minZ + maxZ)
                 if not state.padFound then
-                  logLine(string.format("RED WOOL PAD FOUND at (%.2f, %.2f, %.2f) blocks=%d", cx, cy, cz, cnt))
+                  logLine(string.format("RED WOOL PAD FOUND at (%.2f, %.2f, %.2f) blocks=%d (from %d lidars)",
+                    cx, cy, cz, cnt, #downLidars))
                   flushLog()
                 end
                 state.padFound = true
@@ -528,115 +583,132 @@ local function sensorLoop()
               state.sensorErr = "NO RED WOOL!"
             end
           else
-            state.sensorErr = "LAND_ERR:" .. tostring(hits)
+            state.sensorErr = "LAND_ERR:" .. tostring(lastErrMsg)
           end
         else
           state.sensorErr = "NEED LIDAR FOR LAND"
         end
-        sleep(0.10) -- fast 10 Hz Lidar updates during landing!
+        sleep(0.08) -- fast updates during landing!
 
-      -- === MODE B: PLAYER TRACKING ===
+      -- === MODE B: PLAYER TRACKING (ALL SENSORS ON PIN 3 & 4) ===
       elseif state.followOn then
         local best = nil
         local bestDistSq = math.huge
+        local locked = state.playerPos and ((now - state.lastSeenAt) < LOST_TIMEOUT)
+        local totalHits = 0
+        local lastErr = nil
 
-        if sensorKind == "LIDAR" then
-          local locked = state.playerPos and ((now - state.lastSeenAt) < LOST_TIMEOUT)
-          local opts = {
-            range    = math.min(64.0, lidarMaxRange),
-            players  = true,
-            entities = true,
-            blocks   = false,
-            ownShip  = false,
-          }
+        for _, s in ipairs(sensors) do
+          if s.kind == "LIDAR" then
+            local opts = {
+              range    = math.min(64.0, s.maxRange),
+              players  = true,
+              entities = true,
+              blocks   = false,
+              ownShip  = false,
+            }
 
-          if locked then
-            local dx = state.playerPos.x - pos.x
-            local dy = state.playerPos.y - pos.y
-            local dz = state.playerPos.z - pos.z
-            local dLen = math.sqrt(dx*dx + dy*dy + dz*dz)
-            local okDir, sensorDirW = pcall(sensorDev.getDirection, "world")
-            local aimAngle = math.min(26.0, lidarMaxAngle)
-            if dLen > 1.0 and okDir and type(sensorDirW) == "table" then
-              local aim = { x = dx / dLen, y = dy / dLen, z = dz / dLen }
-              local sDir = normalize(sensorDirW)
-              local offDeg = math.deg(math.acos(clamp(dot(aim, sDir), -1.0, 1.0)))
-              if offDeg + aimAngle < 88.0 then
-                opts.direction = aim
-                opts.frame = "world"
-                opts.angle = aimAngle
-                opts.rays  = math.min(512, lidarMaxRays)
+            local skipThisLidar = false
+            if locked then
+              local dx = state.playerPos.x - pos.x
+              local dy = state.playerPos.y - pos.y
+              local dz = state.playerPos.z - pos.z
+              local dLen = math.sqrt(dx*dx + dy*dy + dz*dz)
+              local okDir, sensorDirW = pcall(s.dev.getDirection, "world")
+              local aimAngle = math.min(26.0, s.maxAngle)
+              if dLen > 1.0 and okDir and type(sensorDirW) == "table" then
+                local aim = { x = dx / dLen, y = dy / dLen, z = dz / dLen }
+                local sDir = normalize(sensorDirW)
+                local offDeg = math.deg(math.acos(clamp(dot(aim, sDir), -1.0, 1.0)))
+                if offDeg + aimAngle < 88.0 then
+                  opts.direction = aim
+                  opts.frame = "world"
+                  opts.angle = aimAngle
+                  opts.rays  = math.min(512, s.maxRays)
+                elseif offDeg < 88.0 then
+                  opts.angle = math.min(80.0, s.maxAngle)
+                  opts.rays  = math.min(768, s.maxRays)
+                else
+                  -- Player is outside this lidar's hemisphere; skip so another lidar can track faster
+                  skipThisLidar = (#sensors > 1)
+                end
               else
-                opts.angle = math.min(80.0, lidarMaxAngle)
-                opts.rays  = math.min(768, lidarMaxRays)
+                opts.angle = math.min(80.0, s.maxAngle)
+                opts.rays  = math.min(768, s.maxRays)
               end
             else
-              opts.angle = math.min(80.0, lidarMaxAngle)
-              opts.rays  = math.min(768, lidarMaxRays)
+              opts.angle = math.min(80.0, s.maxAngle)
+              opts.rays  = math.min(768, s.maxRays)
             end
-          else
-            opts.angle = math.min(80.0, lidarMaxAngle)
-            opts.rays  = math.min(768, lidarMaxRays)
-          end
 
-          local ok, hits = pcall(sensorDev.scan, opts)
-          state.scanCount = state.scanCount + 1
-          if ok and type(hits) == "table" then
-            state.sensorErr = "OK(" .. #hits .. ")"
-            for _, h in ipairs(hits) do
-              local ent = h.entity
-              local hType = string.lower(tostring(h.type or ""))
-              local eType = ent and string.lower(tostring(ent.type or ent.id or "")) or ""
-              local isPlayer = (hType == "player") or (eType == "minecraft:player") or (ent and ent.name ~= nil and eType:find("player") ~= nil)
-              if isPlayer then
-                local p = (ent and ent.position) or h.position
-                if p and p.x then
-                  local dx, dy, dz = p.x - pos.x, p.y - pos.y, p.z - pos.z
+            if not skipThisLidar then
+              local ok, hits = pcall(s.dev.scan, opts)
+              state.scanCount = state.scanCount + 1
+              if ok and type(hits) == "table" then
+                totalHits = totalHits + #hits
+                for _, h in ipairs(hits) do
+                  local ent = h.entity
+                  local hType = string.lower(tostring(h.type or ""))
+                  local eType = ent and string.lower(tostring(ent.type or ent.id or "")) or ""
+                  local isPlayer = (hType == "player") or (eType == "minecraft:player") or (ent and ent.name ~= nil and eType:find("player") ~= nil)
+                  if isPlayer then
+                    local p = (ent and ent.position) or h.position
+                    if p and p.x then
+                      local dx, dy, dz = p.x - pos.x, p.y - pos.y, p.z - pos.z
+                      local d2 = dx*dx + dy*dy + dz*dz
+                      if d2 < bestDistSq then
+                        bestDistSq = d2
+                        best = {
+                          x = p.x, y = p.y, z = p.z,
+                          name = (ent and ent.name) or "player",
+                          dist = math.sqrt(d2),
+                          pin  = s.pin,
+                        }
+                      end
+                    end
+                  end
+                end
+              else
+                lastErr = string.format("P%d:%s", s.pin, tostring(hits))
+              end
+            end
+
+          elseif s.kind == "RADAR" then
+            local ok, tracks = pcall(s.dev.getTracks)
+            state.scanCount = state.scanCount + 1
+            if ok and type(tracks) == "table" then
+              totalHits = totalHits + #tracks
+              for _, t in ipairs(tracks) do
+                local cat = string.upper(tostring(t.category or ""))
+                local et  = string.lower(tostring(t.entityType or ""))
+                if (cat == "PLAYER" or et == "minecraft:player") and t.position then
+                  local dx = (t.position.x or 0) - pos.x
+                  local dy = (t.position.y or 0) - pos.y
+                  local dz = (t.position.z or 0) - pos.z
                   local d2 = dx*dx + dy*dy + dz*dz
                   if d2 < bestDistSq then
                     bestDistSq = d2
                     best = {
-                      x = p.x, y = p.y, z = p.z,
-                      name = (ent and ent.name) or "player",
+                      x = t.position.x or 0,
+                      y = t.position.y or 0,
+                      z = t.position.z or 0,
+                      name = tostring(t.name or t.id or "player"),
                       dist = math.sqrt(d2),
+                      pin  = s.pin,
                     }
                   end
                 end
               end
+            else
+              lastErr = string.format("P%d:%s", s.pin, tostring(tracks))
             end
-          else
-            state.sensorErr = "ERR:" .. tostring(hits)
           end
 
-        elseif sensorKind == "RADAR" then
-          local ok, tracks = pcall(sensorDev.getTracks)
-          state.scanCount = state.scanCount + 1
-          if ok and type(tracks) == "table" then
-            state.sensorErr = "OK(" .. #tracks .. ")"
-            for _, t in ipairs(tracks) do
-              local cat = string.upper(tostring(t.category or ""))
-              local et  = string.lower(tostring(t.entityType or ""))
-              if (cat == "PLAYER" or et == "minecraft:player") and t.position then
-                local dx = (t.position.x or 0) - pos.x
-                local dy = (t.position.y or 0) - pos.y
-                local dz = (t.position.z or 0) - pos.z
-                local d2 = dx*dx + dy*dy + dz*dz
-                if d2 < bestDistSq then
-                  bestDistSq = d2
-                  best = {
-                    x = t.position.x or 0,
-                    y = t.position.y or 0,
-                    z = t.position.z or 0,
-                    name = tostring(t.name or t.id or "player"),
-                    dist = math.sqrt(d2),
-                  }
-                end
-              end
-            end
-          else
-            state.sensorErr = "ERR:" .. tostring(tracks)
-          end
+          -- If we already got a fresh player lock from the first sensor, no need to double-scan
+          if best and locked then break end
         end
+
+        state.sensorErr = lastErr and ("ERR:" .. lastErr) or ("OK(" .. totalHits .. ")")
 
         if best then
           local wasNew = (state.playerPos == nil)
@@ -647,8 +719,8 @@ local function sensorLoop()
           state.targetX = best.x
           state.targetZ = best.z
           if wasNew then
-            logLine(string.format("LOCKED PLAYER %s at (%.2f, %.2f, %.2f) dist=%.1fm",
-              tostring(best.name), best.x, best.y, best.z, best.dist))
+            logLine(string.format("LOCKED PLAYER %s via PIN %d at (%.2f, %.2f, %.2f) dist=%.1fm",
+              tostring(best.name), best.pin or 0, best.x, best.y, best.z, best.dist))
             flushLog()
           end
         elseif state.playerPos and (now - state.lastSeenAt) > LOST_TIMEOUT then
@@ -657,7 +729,7 @@ local function sensorLoop()
           state.playerPos  = nil
           state.playerDist = nil
         end
-        sleep(0.20)
+        sleep(0.15)
       else
         sleep(0.25)
       end
@@ -843,26 +915,43 @@ local function flightLoop()
       local tiltAx, tiltAz = 0.0, 0.0
       fLocX, fLocZ = 0.0, 0.0
 
-      if hasDirectX then
-        local aLocX = clamp(dVLocX * KV_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
-        fLocX = mass * aLocX
-      else
-        local errLocX = errX * xHoriz.x + errZ * xHoriz.z
-        local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
-        local aLocX = clamp(errLocX * KP_POS_TILT - velLocX * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
-        tiltAx = tiltAx + xHoriz.x * aLocX
-        tiltAz = tiltAz + xHoriz.z * aLocX
-      end
+      -- Scale down horizontal RCS push when tilted so attitude stabilization always wins!
+      local tiltPriorityScale = clamp(1.0 - math.max(0.0, tiltDegNow - 3.0) / 10.0, 0.25, 1.0)
+      local effMaxDirectA = MAX_DIRECT_A * tiltPriorityScale
 
-      if hasDirectZ then
-        local aLocZ = clamp(dVLocZ * KV_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
+      if hasDirectX and hasDirectZ then
+        local aLocX = dVLocX * KV_DIRECT
+        local aLocZ = dVLocZ * KV_DIRECT
+        local aMag  = math.sqrt(aLocX * aLocX + aLocZ * aLocZ)
+        if aMag > effMaxDirectA then
+          local s = effMaxDirectA / aMag
+          aLocX = aLocX * s
+          aLocZ = aLocZ * s
+        end
+        fLocX = mass * aLocX
         fLocZ = mass * aLocZ
       else
-        local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
-        local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
-        local aLocZ = clamp(errLocZ * KP_POS_TILT - velLocZ * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
-        tiltAx = tiltAx + zHoriz.x * aLocZ
-        tiltAz = tiltAz + zHoriz.z * aLocZ
+        if hasDirectX then
+          local aLocX = clamp(dVLocX * KV_DIRECT, -effMaxDirectA, effMaxDirectA)
+          fLocX = mass * aLocX
+        else
+          local errLocX = errX * xHoriz.x + errZ * xHoriz.z
+          local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
+          local aLocX = clamp(errLocX * KP_POS_TILT - velLocX * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
+          tiltAx = tiltAx + xHoriz.x * aLocX
+          tiltAz = tiltAz + xHoriz.z * aLocX
+        end
+
+        if hasDirectZ then
+          local aLocZ = clamp(dVLocZ * KV_DIRECT, -effMaxDirectA, effMaxDirectA)
+          fLocZ = mass * aLocZ
+        else
+          local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
+          local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
+          local aLocZ = clamp(errLocZ * KP_POS_TILT - velLocZ * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
+          tiltAx = tiltAx + zHoriz.x * aLocZ
+          tiltAz = tiltAz + zHoriz.z * aLocZ
+        end
       end
 
       desiredUp = normalize({ x = tiltAx, y = gMag, z = tiltAz })
