@@ -13,12 +13,55 @@
 --   - Clickable Quick-Action Buttons + Command Prompt
 -- ============================================================================
 
-local VERSION       = "5.2"
+local VERSION       = "5.3"
 local RADIO_CHANNEL = 77
 local RADIO_PIN     = 1      -- Signal 1: Radio Modem
 local YAW_PIN       = 2      -- Signal 2: Horizontal (Yaw) Controller
 local PITCH_SIDE    = "left" -- Left side: Vertical (Pitch) Controller
 local MAX_TANK_MB   = 48000  -- reference tank size for fuel bars
+
+-- ---------- Diagnostic Logger (control.log) ----------
+local logFile = fs.open("control.log", "w")
+local function logLine(s)
+  if logFile then logFile.writeLine(string.format("[%.2f] %s", os.clock(), tostring(s))) end
+end
+local function flushLog()
+  if logFile then logFile.flush() end
+end
+local function listMethods(dev)
+  if type(dev) ~= "table" then return "nil" end
+  local m = {}
+  for k, v in pairs(dev) do
+    if type(v) == "function" then m[#m + 1] = tostring(k) end
+  end
+  table.sort(m)
+  return table.concat(m, ",")
+end
+
+logLine("=== ORBITAL CONTROL v" .. VERSION .. " | PC ID: " .. tostring(os.getComputerID()) .. " ===")
+for _, name in ipairs(peripheral.getNames()) do
+  local dev = peripheral.wrap(name)
+  logLine(string.format("SIDE %-8s type=%s methods=[%s]",
+    name, tostring(peripheral.getType(name)), listMethods(dev)))
+end
+if cee then
+  local okC, pinCnt = pcall(cee.getSignalCount)
+  local maxPins = (okC and tonumber(pinCnt)) or 8
+  local okV, volts = pcall(cee.getPowerVoltage)
+  logLine(string.format("CEE Pwr=%sV pins=%d", okV and string.format("%.1f", tonumber(volts) or 0) or "nil", maxPins))
+  for pin = 1, maxPins do
+    local okHP, hasP = pcall(cee.hasPeripheral, pin)
+    local _, pt = pcall(cee.getPeripheralType, pin)
+    if okHP and hasP then
+      local okG, dev = pcall(cee.getPeripheral, pin)
+      logLine(string.format("PIN %d         type=%s methods=[%s]",
+        pin, tostring(pt), okG and listMethods(dev) or "ERR"))
+    else
+      logLine(string.format("PIN %d         hasPeriph=false", pin))
+    end
+  end
+end
+flushLog()
 
 -- Dish Auto-Track tuning
 local AIM_DEADBAND_DEG = 1.5   -- deg: don't jitter if within 1.5 deg
@@ -126,8 +169,21 @@ if cee then
 end
 
 if not radioDev then
+  logLine("FATAL: No Radio/Modem found!")
+  flushLog()
+  if logFile then logFile.close() end
   error("No Radio/Modem found on Pin 1 or any side! Check power (>=110V) and cables.")
 end
+
+logLine(string.format("BOUND: radio=%s(%s) | yaw=%s(%s) | pitch=%s(%s)",
+  radioKind, radioLoc, yawKind, yawLoc, pitchKind, pitchLoc))
+if radioKind == "CEE_RADIO" then
+  local function g(fn) if fn then local ok, v = pcall(fn); return ok and tostring(v) or ("ERR:"..tostring(v)) end return "-" end
+  logLine(string.format("CEE_RADIO status: isOn=%s canTx=%s hasTx=%s hasRx=%s ch=%s lvl=%s/%s range=%s err=%s",
+    g(radioDev.isOn), g(radioDev.canTransmit), g(radioDev.hasTransmitAntenna), g(radioDev.hasReceiveAntenna),
+    g(radioDev.getChannel), g(radioDev.getLevel), g(radioDev.getMaxLevel), g(radioDev.getRange), g(radioDev.getLastError)))
+end
+flushLog()
 
 -- ---------- Dish Controller Helpers ----------
 local dish = {
@@ -157,13 +213,15 @@ local function setDishAngles(yawDeg, pitchDeg)
   if yawDeg ~= nil then
     dish.yawCmd = yawDeg % 360
     if yawDev and yawKind == "ANGLE" then
-      pcall(yawDev.setAngle, dish.yawCmd)
+      local ok, err = pcall(yawDev.setAngle, dish.yawCmd)
+      if not ok then logLine("YAW setAngle ERR: " .. tostring(err)); flushLog() end
     end
   end
   if pitchDeg ~= nil then
     dish.pitchCmd = clamp(pitchDeg, PITCH_MIN_DEG, PITCH_MAX_DEG)
     if pitchDev and pitchKind == "ANGLE" then
-      pcall(pitchDev.setAngle, dish.pitchCmd)
+      local ok, err = pcall(pitchDev.setAngle, dish.pitchCmd)
+      if not ok then logLine("PITCH setAngle ERR: " .. tostring(err)); flushLog() end
     end
   end
 end
@@ -453,24 +511,34 @@ local function dishTrackLoop()
   local prevAimY, prevAimP = nil, nil
   local lastMoveAt = -999
   local lastScanStepAt = -999
+  local logTick = 0
 
   while running do
     local now = os.clock()
+    logTick = logTick + 1
 
     -- Read RF bearing directly from CEE Radio (works WITHOUT any data from the other side!)
     if radioKind == "CEE_RADIO" then
       local ay, ap, ad, am = nil, nil, nil, nil
+      local aimSrc = "none"
       if radioDev.getLastAim then
         local ok, y, p, d, m = pcall(radioDev.getLastAim)
         if ok and tonumber(y) and tonumber(p) then
-          ay, ap, ad, am = tonumber(y), tonumber(p), tonumber(d), tonumber(m)
+          ay, ap, ad, am, aimSrc = tonumber(y), tonumber(p), tonumber(d), tonumber(m), "aim"
         end
       end
       if not ay and radioDev.getLastBearing then
         local ok, y, p, _, d, m = pcall(radioDev.getLastBearing)
         if ok and tonumber(y) and tonumber(p) then
-          ay, ap, ad, am = tonumber(y), tonumber(p), tonumber(d), tonumber(m)
+          ay, ap, ad, am, aimSrc = tonumber(y), tonumber(p), tonumber(d), tonumber(m), "brg"
         end
+      end
+      if logTick % 10 == 1 then
+        local okE, rErr = pcall(radioDev.getLastError)
+        logLine(string.format("TRACK: src=%s ay=%s ap=%s dist=%s m=%s | scan=%s | Y=%.1f P=%.1f | rErr=%s",
+          aimSrc, tostring(ay), tostring(ap), tostring(ad), tostring(am),
+          tostring(dish.scanning), dish.yawCmd, dish.pitchCmd, okE and tostring(rErr) or "-"))
+        flushLog()
       end
 
       if ay and ap then
@@ -727,6 +795,9 @@ end)
 
 if yawDev and yawKind == "SPEED" then pcall(yawDev.setTargetSpeed, 0) end
 if pitchDev and pitchKind == "SPEED" then pcall(pitchDev.setTargetSpeed, 0) end
+logLine("=== CONTROL END ok=" .. tostring(ok) .. " err=" .. tostring(err) .. " ===")
+flushLog()
+if logFile then logFile.close() end
 setCol(C_TEXT, C_BG)
 term.clear()
 term.setCursorPos(1, 1)
