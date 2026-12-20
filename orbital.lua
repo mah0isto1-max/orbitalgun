@@ -25,20 +25,21 @@
 --   X / Ctrl+T        : immediate emergency stop (thrusters.release)
 -- ============================================================================
 
-local VERSION          = "4.1"
-local SENSOR_PIN       = 3     -- Signal 3: Bottom Lidar (flush with craft bottom)
-local LAND_BLOCK_ID    = "minecraft:red_wool"
-local DEFAULT_TARGET_Y = 35.0  -- default hover/follow altitude (world Y)
-local MAX_CLIMB_VEL    = 3.5   -- m/s max ascent speed
-local MAX_DESCENT_VEL  = 2.8   -- m/s normal descent speed
-local LAND_FAST_SPEED  = 4.0   -- m/s fast descent above 10m AGL
-local LAND_SLOW_AGL    = 10.0  -- m AGL threshold to begin slowing down
-local LAND_TOUCH_DIST  = 0.35  -- m Lidar AGL cutoff for immediate engine stop
-local MAX_FOLLOW_SPEED = 10.0  -- m/s max horizontal follow speed
-local BRAKE_DECEL      = 3.5   -- m/s^2 horizontal braking decel
-local YAW_TURN_RATE    = math.rad(100.0) -- rad/s max auto-turn yaw rate
-local LOST_TIMEOUT     = 3.0   -- seconds without player hit before wide search
-local MAX_LOG_TICKS    = 1000  -- ~100s at 10 Hz
+local VERSION           = "4.2"
+local SENSOR_PIN        = 3     -- Signal 3: Bottom Lidar (4 blocks above barrel tip!)
+local LAND_BLOCK_ID     = "minecraft:red_wool"
+local LIDAR_BOTTOM_OFF  = 4.0   -- blocks of cannon barrel extending BELOW the Lidar
+local DEFAULT_TARGET_Y  = 35.0  -- default hover/follow altitude (world Y)
+local MAX_CLIMB_VEL     = 3.5   -- m/s max ascent speed
+local MAX_DESCENT_VEL   = 2.8   -- m/s normal descent speed
+local LAND_FAST_SPEED   = 4.5   -- m/s fast descent above 18m clearance
+local LAND_SLOW_CLEAR   = 18.0  -- m clearance (15-20 blocks) to begin slow descent
+local LAND_TOUCH_CLEAR  = 0.35  -- m clearance cutoff for immediate engine stop
+local MAX_FOLLOW_SPEED  = 10.0  -- m/s max horizontal follow speed
+local BRAKE_DECEL       = 3.5   -- m/s^2 horizontal braking decel
+local YAW_TURN_RATE     = math.rad(100.0) -- rad/s max auto-turn yaw rate
+local LOST_TIMEOUT      = 3.0   -- seconds without player hit before wide search
+local MAX_LOG_TICKS     = 1000  -- ~100s at 10 Hz (LAND always logged!)
 
 -- Self-righting hysteresis (0..180 deg recovery)
 local RECOVER_ENTER_DEG = 30.0
@@ -406,9 +407,13 @@ local state = {
   padX         = nil,
   padY         = nil,
   padZ         = nil,
-  agl          = nil,     -- straight-down Lidar distance (flush with bottom!)
+  agl          = nil,     -- raw straight-down Lidar distance
+  clearance    = nil,     -- agl - LIDAR_BOTTOM_OFF (true height of barrel tip!)
   belowBlock   = nil,     -- block ID directly below Lidar
+  landYaw      = nil,     -- snapped 90-deg cardinal yaw for square landing
   touchTicks   = 0,
+  stillTicks   = 0,
+  lastLandY    = nil,
 }
 
 logLine(string.format("=== FLIGHT START | target=(%.2f, %.2f, %.2f) | follow=%s | yaw0=%.1f deg ===",
@@ -436,18 +441,23 @@ local function sensorLoop()
           })
           if okRay and type(hit) == "table" and hit.distance then
             state.agl = tonumber(hit.distance)
+            state.clearance = state.agl - LIDAR_BOTTOM_OFF
             state.belowBlock = (hit.block and hit.block.id) or tostring(hit.type or "")
           else
             state.agl = nil
+            state.clearance = nil
             state.belowBlock = nil
           end
 
-          -- 2) Scan for red wool pad center
-          local scanAngle = (state.mode == "LAND" and state.agl and state.agl < 8.0) and 45.0 or 75.0
+          -- 2) Scan for red wool pad center (narrow high-density zoom once found!)
+          local padDistH = (state.padX and state.padZ)
+            and math.sqrt((state.padX - pos.x)^2 + (state.padZ - pos.z)^2) or 999
+          local scanAngle = (state.padFound and padDistH < 3.0) and 22.0 or 75.0
+          local scanRays  = (state.padFound and padDistH < 3.0) and 512 or 1024
           local okS, hits = pcall(sensorDev.scan, {
             range    = math.min(64.0, lidarMaxRange),
             angle    = math.min(scanAngle, lidarMaxAngle),
-            rays     = math.min(768, lidarMaxRays),
+            rays     = math.min(scanRays, lidarMaxRays),
             blocks   = true,
             entities = false,
             players  = false,
@@ -456,51 +466,63 @@ local function sensorLoop()
           })
           state.scanCount = state.scanCount + 1
           if okS and type(hits) == "table" then
-            -- Collect all red_wool hits, pick cluster around closest red_wool hit
-            local woolPts = {}
+            -- Collect unique red_wool block centers to avoid ray-density bias!
+            local woolBlocks = {}
             local closest = nil
             local closestD2 = math.huge
             for _, h in ipairs(hits) do
               local bid = h.block and h.block.id
               if bid == LAND_BLOCK_ID and h.position then
-                local p = h.position
-                woolPts[#woolPts + 1] = p
-                local dx, dz = p.x - pos.x, p.z - pos.z
+                local bx = math.floor(h.position.x) + 0.5
+                local by = math.floor(h.position.y) + 1.0
+                local bz = math.floor(h.position.z) + 0.5
+                local key = bx .. "," .. bz
+                if not woolBlocks[key] then
+                  woolBlocks[key] = { x = bx, y = by, z = bz }
+                end
+                local dx, dz = bx - pos.x, bz - pos.z
                 local d2 = dx*dx + dz*dz
                 if d2 < closestD2 then
                   closestD2 = d2
-                  closest = p
+                  closest = { x = bx, y = by, z = bz }
                 end
               end
             end
 
             if closest then
-              -- Average all red wool hits within 5m of closest hit -> exact pad center!
-              local sx, sy, sz, cnt = 0, 0, 0, 0
-              for _, p in ipairs(woolPts) do
-                local dx, dz = p.x - closest.x, p.z - closest.z
-                if dx*dx + dz*dz <= 25.0 then
-                  sx = sx + p.x; sy = sy + p.y; sz = sz + p.z; cnt = cnt + 1
+              -- Exact bounding-box center of all red wool blocks in this pad cluster!
+              local minX, maxX = closest.x, closest.x
+              local minZ, maxZ = closest.z, closest.z
+              local cnt = 0
+              for _, b in pairs(woolBlocks) do
+                local dx, dz = b.x - closest.x, b.z - closest.z
+                if dx*dx + dz*dz <= 36.0 then
+                  if b.x < minX then minX = b.x end
+                  if b.x > maxX then maxX = b.x end
+                  if b.z < minZ then minZ = b.z end
+                  if b.z > maxZ then maxZ = b.z end
+                  cnt = cnt + 1
                 end
               end
               if cnt > 0 then
-                local cx, cy, cz = sx / cnt, sy / cnt, sz / cnt
+                local cx = 0.5 * (minX + maxX)
+                local cy = closest.y
+                local cz = 0.5 * (minZ + maxZ)
                 if not state.padFound then
-                  logLine(string.format("RED WOOL PAD FOUND at (%.2f, %.2f, %.2f) hits=%d", cx, cy, cz, cnt))
+                  logLine(string.format("RED WOOL PAD FOUND at (%.2f, %.2f, %.2f) blocks=%d", cx, cy, cz, cnt))
                   flushLog()
                 end
                 state.padFound = true
-                -- Smooth pad center update so it doesn't jitter
                 if state.padX then
-                  state.padX = state.padX * 0.6 + cx * 0.4
-                  state.padY = state.padY * 0.6 + cy * 0.4
-                  state.padZ = state.padZ * 0.6 + cz * 0.4
+                  state.padX = state.padX * 0.5 + cx * 0.5
+                  state.padY = cy
+                  state.padZ = state.padZ * 0.5 + cz * 0.5
                 else
                   state.padX, state.padY, state.padZ = cx, cy, cz
                 end
                 state.targetX = state.padX
                 state.targetZ = state.padZ
-                state.sensorErr = string.format("PAD(%d) agl=%.2f", cnt, state.agl or -1)
+                state.sensorErr = string.format("PAD(%d) clr=%.2f", cnt, state.clearance or -1)
               end
             else
               state.sensorErr = "NO RED WOOL!"
@@ -706,13 +728,36 @@ local function flightLoop()
       state.recovering = false
     end
 
-    -- Transition LAND_SEARCH -> LAND once centered over red wool pad
+    local fwdWorld = (st.computerAxes and st.computerAxes.forward) or quatRotate(q, { x = 0, y = 0, z = -1 })
+    local curYaw   = getYaw(fwdWorld)
+    state.curYaw   = curYaw
+
+    -- Snap targetYaw to nearest 90-deg cardinal angle when landing for square alignment!
+    if (state.mode == "LAND_SEARCH" or state.mode == "LAND") and not state.recovering then
+      if not state.landYaw then
+        local qStep = math.pi * 0.5
+        state.landYaw = wrapAngle(math.floor((curYaw / qStep) + 0.5) * qStep)
+      end
+      state.targetYaw = state.landYaw
+    elseif not state.recovering and hDist > 2.5 then
+      local goalYaw = math.atan2(-errZ, errX)
+      local dYaw = wrapAngle(goalYaw - state.targetYaw)
+      local maxStep = YAW_TURN_RATE * dt
+      state.targetYaw = wrapAngle(state.targetYaw + clamp(dYaw, -maxStep, maxStep))
+    end
+
+    local yawErrDeg = math.abs(math.deg(wrapAngle(state.targetYaw - curYaw)))
+    local hSpd = math.sqrt(vx * vx + vz * vz)
+
+    -- Transition LAND_SEARCH -> LAND once centered & aligned square over red wool pad
     if state.mode == "LAND_SEARCH" and not state.recovering then
-      if state.padFound and hDist < 0.45 and tiltDegNow < 2.5 then
+      if state.padFound and hDist < 0.22 and hSpd < 0.30 and tiltDegNow < 1.5 and yawErrDeg < 2.5 then
         state.mode = "LAND"
         state.touchTicks = 0
-        logLine(string.format("CENTERED OVER RED WOOL (hDist=%.2fm, agl=%s) -> STARTING DESCENT",
-          hDist, state.agl and string.format("%.2f", state.agl) or "nil"))
+        state.stillTicks = 0
+        state.lastLandY = pos.y
+        logLine(string.format("CENTERED & ALIGNED OVER RED WOOL (hDist=%.2fm, yawErr=%.1f, clr=%s) -> STARTING DESCENT",
+          hDist, yawErrDeg, state.clearance and string.format("%.2f", state.clearance) or "nil"))
         flushLog()
       end
     end
@@ -720,35 +765,43 @@ local function flightLoop()
     -- Altitude controller
     local ay
     if state.mode == "LAND" and not state.recovering then
-      local agl = state.agl
+      local clr = state.clearance
       local onWool = (state.belowBlock == LAND_BLOCK_ID)
 
-      -- Lidar is flush with bottom of craft -> immediate touchdown cutoff!
-      if agl and agl <= LAND_TOUCH_DIST then
+      -- Touchdown detection: Lidar clearance <= 0.35m (agl <= 4.35m) OR resting still near ground
+      local yMoved = state.lastLandY and math.abs(pos.y - state.lastLandY) or 99
+      state.lastLandY = pos.y
+      if clr and clr <= LAND_TOUCH_CLEAR then
         state.touchTicks = state.touchTicks + 1
-        if state.touchTicks >= 2 then
-          state.lastErr = "LANDED ON RED WOOL (agl=" .. string.format("%.2fm", agl) .. ")"
-          logLine(string.format("%04d LANDED! agl=%.2f block=%s pos=%s",
-            tick, agl, tostring(state.belowBlock), fmtVec(pos)))
-          flushLog()
-          state.running = false
-          break
-        end
       else
         state.touchTicks = 0
       end
+      if clr and clr <= 0.85 and yMoved < 0.025 then
+        state.stillTicks = state.stillTicks + 1
+      else
+        state.stillTicks = 0
+      end
 
-      -- Safety: if drifted off red wool below 10m, pause descent & re-center!
-      if agl and agl < LAND_SLOW_AGL and not onWool and hDist > 0.6 then
+      if state.touchTicks >= 2 or state.stillTicks >= 4 then
+        state.lastErr = string.format("LANDED ON RED WOOL (agl=%.2fm clr=%.2fm)", state.agl or 0, clr or 0)
+        logLine(string.format("%04d LANDED! agl=%.2f clr=%.2f block=%s pos=%s",
+          tick, state.agl or 0, clr or 0, tostring(state.belowBlock), fmtVec(pos)))
+        flushLog()
+        state.running = false
+        break
+      end
+
+      -- Safety: if drifted off red wool or misaligned below 18m clearance, pause descent & re-align!
+      if clr and clr < LAND_SLOW_CLEAR and ((not onWool and hDist > 0.35) or hDist > 0.65 or yawErrDeg > 5.0) then
         ay = clamp((0.0 - vy) * KD_ALT, -3.0, 3.0)
       else
         local desVy
-        if not agl or agl > LAND_SLOW_AGL then
-          -- Fast descent above 10m AGL
+        if not clr or clr > LAND_SLOW_CLEAR then
+          -- Fast descent above 18m clearance
           desVy = -LAND_FAST_SPEED
         else
-          -- Smooth slow descent below 10m AGL (2.0 m/s at 10m -> 0.50 m/s near ground)
-          desVy = -clamp(0.45 + agl * 0.16, 0.50, 2.0)
+          -- Smooth progressive slow descent from 18m down to 0m (2.2 m/s -> 0.45 m/s)
+          desVy = -clamp(0.40 + clr * 0.10, 0.45, 2.2)
         end
         ay = clamp((desVy - vy) * KD_ALT, -4.5, 4.5)
       end
@@ -816,18 +869,6 @@ local function flightLoop()
       fLocY = mass * (gMag + ay) / math.max(0.55, upWorld.y)
     end
 
-    -- Auto-turn Yaw smoothly toward horizontal flight direction (when moving > 2.5m)
-    local fwdWorld = (st.computerAxes and st.computerAxes.forward) or quatRotate(q, { x = 0, y = 0, z = -1 })
-    local curYaw   = getYaw(fwdWorld)
-    state.curYaw   = curYaw
-
-    if not state.recovering and state.mode ~= "LAND" and hDist > 2.5 then
-      local goalYaw = math.atan2(-errZ, errX)
-      local dYaw = wrapAngle(goalYaw - state.targetYaw)
-      local maxStep = YAW_TURN_RATE * dt
-      state.targetYaw = wrapAngle(state.targetYaw + clamp(dYaw, -maxStep, maxStep))
-    end
-
     local tiltErr, tiltDeg = computeTiltError(upWorld, desiredUp, { x = xAxisW.x, y = 0, z = xAxisW.z })
     state.tiltDeg = tiltDeg
     local yawErr = state.recovering and 0.0 or wrapAngle(state.targetYaw - curYaw)
@@ -855,10 +896,13 @@ local function flightLoop()
       or (state.mode == "LAND_SEARCH" and "LPAD")
       or (state.followOn and (state.playerPos and "TRACK" or "SRCH") or "HOVER")
 
-    if tick <= MAX_LOG_TICKS then
+    if tick <= MAX_LOG_TICKS or state.mode == "LAND" or state.mode == "LAND_SEARCH" then
       local infoStr
       if state.mode == "LAND" or state.mode == "LAND_SEARCH" then
-        infoStr = string.format("agl=%s %s", state.agl and string.format("%.2f", state.agl) or "-", tostring(state.belowBlock or "-"))
+        infoStr = string.format("clr=%s agl=%s %s",
+          state.clearance and string.format("%.2f", state.clearance) or "-",
+          state.agl and string.format("%.2f", state.agl) or "-",
+          tostring(state.belowBlock or "-"))
       else
         infoStr = state.playerPos and string.format("%.1fm", state.playerDist or 0) or "-"
       end
@@ -882,10 +926,11 @@ local function flightLoop()
       print("=== ORBITAL CANNON v" .. VERSION .. " ===")
       print(string.format("Mode: %-5s | dt:%.2fs | Tilt:%.1f Yaw:%.0f", modeLabel, dt, state.tiltDeg, math.deg(curYaw)))
       if state.mode == "LAND" or state.mode == "LAND_SEARCH" then
-        print(string.format("AGL:%s | Pad:%s | Err:%.2fm",
-          state.agl and string.format("%.2fm", state.agl) or "---",
-          state.padFound and "RED_WOOL" or "SEARCH", hDist))
-        print("Below: " .. tostring(state.belowBlock or "---"))
+        print(string.format("Clr:%s (AGL:%s) Err:%.2fm",
+          state.clearance and string.format("%.2fm", state.clearance) or "---",
+          state.agl and string.format("%.1f", state.agl) or "-", hDist))
+        print(string.format("Pad:%s | Below:%s",
+          state.padFound and "RED_WOOL" or "SEARCH", tostring(state.belowBlock or "---")))
       else
         print(string.format("Y: %.2f / %.1f (Vy %+.2f)", pos.y, state.targetY, vy))
         if state.playerPos then
@@ -916,7 +961,10 @@ local function keyLoop()
       state.followOn = false
       state.padFound = false
       state.padX, state.padY, state.padZ = nil, nil, nil
+      state.landYaw = nil
       state.touchTicks = 0
+      state.stillTicks = 0
+      state.lastLandY = nil
       logLine("USER PRESSED [L]: Starting Red Wool precision landing search")
       flushLog()
     elseif key == keys.f then
