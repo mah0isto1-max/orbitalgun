@@ -1,16 +1,16 @@
 -- ============================================================================
--- orbital.lua (v4.4) — 10 Hz 6-DOF Orbital Cannon (Dual Max-Power Lidars)
--- New in v4.4:
---   1. SOR 6-DOF Solver (omega=1.4, 80 sweeps, W_TORQUE=12):
---      - Fixes horizontal force lag (ferr 158 -> <5 pN) caused by top-mounted
---        RCS torque coupling, eliminating the orbiting/overshoot around the pad.
---      - Critically damped horizontal approach (BRAKE_DECEL=1.4, KP_POS=0.85).
---   2. Dual Lidars (Pin 3 & Pin 4) at MAXIMUM specs:
---      - Full 64m range, 90 deg FOV, 4096 rays on both Lidars!
---      - Locks onto a single Red Wool pad cluster (no jumping between pads).
+-- orbital.lua (v5.0) — 10 Hz 6-DOF Orbital Cannon + Remote Radio Control
+-- New in v5.0:
+--   - Auto-detects CEE Radio Modem (cee_radio) OR CC Wireless/Ender Modem
+--     on any side or CEE pin (channel 77).
+--   - Receives remote commands from control.lua:
+--       goto(x, z, y), alt(y/dy), fire, follow, land, hold, yaw, stop, ping
+--   - Broadcasts live telemetry (pos, target, mode, tilt, yaw, power, fuel,
+--     clearance, shots) at 2 Hz back to the ground control computer!
 -- ============================================================================
 
-local VERSION           = "4.9"
+local VERSION           = "5.0"
+local RADIO_CHANNEL     = 77    -- shared channel for CEE Radio & CC Wireless Modem
 local FIRE_PIN          = 1     -- Signal 1: Create Radar Fire Controller
 local BATT_PIN          = 2     -- Signal 2: Battery voltage probe (cee.getSignalVoltage)
 local FIRE_PULSE_SEC    = 0.60  -- seconds to hold fireOn() per shot
@@ -288,6 +288,44 @@ end
 
 local sensorKind = (#sensors > 0) and (string.format("%dx%s", #sensors, sensors[1].kind)) or "NONE"
 
+-- Auto-detect Radio / Wireless Modem (CEE Radio OR CC Wireless/Ender Modem)
+local radioDev, radioKind, radioLoc = nil, "NONE", "-"
+local function tryBindRadio(dev, pType, loc)
+  if radioDev or type(dev) ~= "table" then return end
+  local pt = string.lower(tostring(pType or ""))
+  if pt == "cee_radio" or (type(dev.publish) == "function" and type(dev.setChannel) == "function") then
+    radioDev, radioKind, radioLoc = dev, "CEE_RADIO", loc
+    pcall(dev.setChannel, RADIO_CHANNEL)
+    if dev.getMaxLevel and dev.setLevel then
+      local okM, ml = pcall(dev.getMaxLevel)
+      if okM and tonumber(ml) then pcall(dev.setLevel, tonumber(ml)) end
+    end
+  elseif pt == "modem" or (type(dev.isWireless) == "function" and type(dev.open) == "function") then
+    local okW, isW = pcall(dev.isWireless)
+    if okW and isW then
+      radioDev, radioKind, radioLoc = dev, "MODEM", loc
+      pcall(dev.open, RADIO_CHANNEL)
+    end
+  end
+end
+
+for _, name in ipairs(peripheral.getNames()) do
+  tryBindRadio(peripheral.wrap(name), peripheral.getType(name), name)
+end
+if not radioDev and cee then
+  local okC, pinCnt = pcall(cee.getSignalCount)
+  local maxPins = (okC and tonumber(pinCnt)) or 8
+  for pin = 1, maxPins do
+    local okHP, hasP = pcall(cee.hasPeripheral, pin)
+    if okHP and hasP then
+      local okPT, pType = pcall(cee.getPeripheralType, pin)
+      local okG, dev = pcall(cee.getPeripheral, pin)
+      if okG then tryBindRadio(dev, pType, "pin" .. pin) end
+    end
+  end
+end
+logLine(string.format("RADIO: kind=%s loc=%s ch=%d", radioKind, radioLoc, RADIO_CHANNEL))
+
 do
   local pwr = readPowerStatus()
   local aL = readTankMb(tankL)
@@ -490,7 +528,170 @@ local state = {
   firing       = false,
   fireUntil    = 0.0,
   shotsFired   = 0,
+  -- Remote radio link state
+  lastRadioCmd = nil,
+  lastCmdSeq   = -1,
+  lastRadioAt  = -999,
 }
+
+local function triggerFire(source)
+  if fireDev then
+    state.shotsFired = state.shotsFired + 1
+    state.firing = true
+    state.fireUntil = os.clock() + FIRE_PULSE_SEC
+    setFireState(true)
+    local stNow = ship.getState()
+    logLine(string.format("%s FIRED CANNON #%d! pos=%s tilt=%.1f mass=%.2f",
+      tostring(source or "USER"), state.shotsFired, fmtVec(stNow and stNow.position), state.tiltDeg,
+      stNow and tonumber(stNow.mass) or 0))
+    flushLog()
+    return true
+  else
+    logLine(tostring(source or "USER") .. " PRESSED FIRE, but no Fire Controller on Pin 1 / back!")
+    flushLog()
+    return false
+  end
+end
+
+local function buildTelemetry()
+  local p = state.curPos or p0
+  local modeLabel = state.recovering and "FLIP!"
+    or (state.mode == "LAND" and "LAND")
+    or (state.mode == "LAND_SEARCH" and "LPAD")
+    or (state.followOn and (state.playerPos and "TRACK" or "SRCH") or "HOVER")
+  local hDist = math.sqrt((state.targetX - p.x)^2 + (state.targetZ - p.z)^2)
+  return {
+    proto   = "orbital_tel",
+    ver     = VERSION,
+    id      = os.getComputerID(),
+    mode    = modeLabel,
+    x       = math.floor(p.x * 10 + 0.5) / 10,
+    y       = math.floor(p.y * 10 + 0.5) / 10,
+    z       = math.floor(p.z * 10 + 0.5) / 10,
+    tx      = math.floor(state.targetX * 10 + 0.5) / 10,
+    ty      = math.floor(state.targetY * 10 + 0.5) / 10,
+    tz      = math.floor(state.targetZ * 10 + 0.5) / 10,
+    hDist   = math.floor(hDist * 10 + 0.5) / 10,
+    tilt    = math.floor(state.tiltDeg * 10 + 0.5) / 10,
+    yaw     = math.floor(math.deg(state.curYaw) + 0.5),
+    clr     = state.clearance and (math.floor(state.clearance * 10 + 0.5) / 10) or nil,
+    pwrV    = state.pwr.v and (math.floor(state.pwr.v * 10 + 0.5) / 10) or nil,
+    batV    = state.pwr.batV and (math.floor(state.pwr.batV * 10 + 0.5) / 10) or nil,
+    fuelL   = state.fuelL,
+    fuelR   = state.fuelR,
+    shots   = state.shotsFired,
+    firing  = state.firing,
+    fireRdy = (fireDev ~= nil),
+    pad     = state.padFound,
+    player  = state.playerName,
+    lastCmd = state.lastRadioCmd,
+  }
+end
+
+local function sendTelemetry()
+  if not radioDev then return end
+  local tel = buildTelemetry()
+  if radioKind == "CEE_RADIO" then
+    pcall(radioDev.publish, "tel", tel)
+  elseif radioKind == "MODEM" then
+    pcall(radioDev.transmit, RADIO_CHANNEL, RADIO_CHANNEL, tel)
+  end
+end
+
+local function handleRemoteCmd(msg)
+  if type(msg) ~= "table" or msg.proto ~= "orbital_cmd" then return end
+  local seq = tonumber(msg.seq)
+  if seq and seq == state.lastCmdSeq then return end
+  if seq then state.lastCmdSeq = seq end
+
+  local cmd = tostring(msg.cmd or "")
+  state.lastRadioCmd = cmd
+  state.lastRadioAt  = os.clock()
+  logLine(string.format("RADIO CMD [%s] seq=%s args=%s", cmd, tostring(seq), textutils.serialize(msg):gsub("\n", " ")))
+  flushLog()
+
+  if cmd == "goto" then
+    local nx, nz, ny = tonumber(msg.x), tonumber(msg.z), tonumber(msg.y)
+    if nx and nz then
+      state.mode = "HOVER"
+      state.followOn = false
+      state.targetX = nx
+      state.targetZ = nz
+      if ny then state.targetY = ny end
+    end
+  elseif cmd == "alt" then
+    local ny, dy = tonumber(msg.y), tonumber(msg.dy)
+    state.mode = "HOVER"
+    if ny then
+      state.targetY = ny
+    elseif dy then
+      state.targetY = state.targetY + dy
+    end
+  elseif cmd == "fire" then
+    triggerFire("RADIO")
+  elseif cmd == "follow" then
+    state.mode = "HOVER"
+    if msg.on ~= nil then
+      state.followOn = (msg.on == true)
+    else
+      state.followOn = not state.followOn
+    end
+  elseif cmd == "land" then
+    state.mode = "LAND_SEARCH"
+    state.followOn = false
+    state.padFound = false
+    state.padX, state.padY, state.padZ = nil, nil, nil
+    state.landYaw = nil
+    state.touchTicks = 0
+    state.stillTicks = 0
+    state.lastLandY = nil
+  elseif cmd == "hold" then
+    state.mode = "HOVER"
+    state.followOn = false
+    local stNow = ship.getState()
+    if stNow and stNow.position then
+      state.targetX = stNow.position.x
+      state.targetZ = stNow.position.z
+    end
+  elseif cmd == "yaw" then
+    local deg = tonumber(msg.deg)
+    if deg then
+      state.targetYaw = wrapAngle(math.rad(deg))
+    end
+  elseif cmd == "stop" then
+    state.lastErr = "REMOTE STOP"
+    state.running = false
+  end
+  sendTelemetry()
+end
+
+local function radioLoop()
+  if not radioDev then
+    while state.running do sleep(1.0) end
+    return
+  end
+  while state.running do
+    local ev, p1, p2, p3, p4, p5 = os.pullEvent()
+    if ev == "modem_message" then
+      -- p1=side, p2=ch, p3=replyCh, p4=msg, p5=dist
+      if p2 == RADIO_CHANNEL then handleRemoteCmd(p4) end
+    elseif ev == "cee_radio_state" then
+      -- p1=ch, p2=sender, p3=key, p4=value, p5=dist
+      if p3 == "cmd" then handleRemoteCmd(p4) end
+    elseif ev == "cee_radio" or ev == "radio_message" then
+      if type(p4) == "table" then handleRemoteCmd(p4)
+      elseif type(p3) == "table" then handleRemoteCmd(p3)
+      elseif type(p2) == "table" then handleRemoteCmd(p2) end
+    end
+  end
+end
+
+local function telemetryLoop()
+  while state.running do
+    if radioDev then sendTelemetry() end
+    sleep(0.5)
+  end
+end
 
 logLine(string.format("=== FLIGHT START | target=(%.2f, %.2f, %.2f) | follow=%s | yaw0=%.1f deg ===",
   state.targetX, state.targetY, state.targetZ, tostring(state.followOn), math.deg(state.targetYaw)))
@@ -1138,7 +1339,7 @@ local function flightLoop()
         state.pwr.v and string.format("%.0fV", state.pwr.v) or "-",
         state.fuelL and string.format("%.0fk", state.fuelL / 1000) or "-",
         state.fuelR and string.format("%.0fk", state.fuelR / 1000) or "-"))
-      print(string.format("Fire(P1):%-7s | Main:%.0f RCS:%.0f", fireStatus, mainSum, rcsSum))
+      print(string.format("Fire(P1):%-7s | Radio:%s(%s)", fireStatus, radioKind, radioLoc))
       print("[R]Fire [F]Fol [L]Land [Spc/Shf]Y [X]Off")
     end
   end
@@ -1152,20 +1353,7 @@ local function keyLoop()
       state.running = false
       break
     elseif key == keys.r or key == keys.enter then
-      if fireDev then
-        state.shotsFired = state.shotsFired + 1
-        state.firing = true
-        state.fireUntil = os.clock() + FIRE_PULSE_SEC
-        setFireState(true)
-        local stNow = ship.getState()
-        logLine(string.format("USER FIRED CANNON #%d! pos=%s tilt=%.1f mass=%.2f",
-          state.shotsFired, fmtVec(stNow and stNow.position), state.tiltDeg,
-          stNow and tonumber(stNow.mass) or 0))
-        flushLog()
-      else
-        logLine("USER PRESSED FIRE, but no Fire Controller on Pin 1 / back!")
-        flushLog()
-      end
+      triggerFire("USER")
     elseif key == keys.l then
       state.mode = "LAND_SEARCH"
       state.followOn = false
@@ -1210,7 +1398,7 @@ end
 
 -- ---------- Run with Safe Cleanup ----------
 local okRun, errRun = pcall(function()
-  parallel.waitForAny(flightLoop, sensorLoop, keyLoop)
+  parallel.waitForAny(flightLoop, sensorLoop, keyLoop, radioLoop, telemetryLoop)
 end)
 
 setFireState(false)
