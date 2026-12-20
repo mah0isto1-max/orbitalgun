@@ -1,47 +1,45 @@
 -- ============================================================================
--- orbital.lua (v3.1) — 10 Hz Full 6-DOF Orbital Cannon Hover Controller
--- Improvements from v3.0 orbital.log:
---   1. Full 0..180 deg Self-Righting Recovery:
---      - Removed 75 deg ABORT cutoff (manual stop via X / Ctrl+T).
---      - True angle-axis attitude error (atan2) with deterministic 180-deg
---        kick axis so it recovers even when completely upside-down!
---      - Projects world lift into ship-local frame via quatRotateInv so -Y RCS
---        holds altitude even while flipping back from 180 deg!
---   2. Faster main-thruster load transfer (reg_rcs=0.08, 30 sweeps) so the 2
---      main liquid thrusters carry ~100% of steady hover weight and RCS stays
---      near zero in calm hover.
---   3. Tighter altInt anti-windup (|errY| < 2.0 and |vy| < 1.0) to eliminate
---      the 0.56m overshoot when arriving at Y = 60.00.
---   4. Reduced tank/power polling frequency (every 50 ticks) for cleaner 10 Hz.
---
--- Usage:
---   orbital        -> hover at world Y = 60.0
---   orbital 80     -> hover at world Y = 80.0
---   orbital +15    -> hover 15 blocks above current Y
+-- orbital.lua (v4.0) — 10 Hz 6-DOF Orbital Cannon + Signal 3 Player Tracking
+-- New in v4.0:
+--   1. Default altitude = 35.0 (override via CLI: `orbital 60` or `orbital +15`).
+--   2. Signal 3 Player Tracking (parallel sensorLoop, never blocks 10 Hz flight!):
+--      - Automatically supports Create: Propulsion Lidar (`lidar.scan` with
+--        two-stage wide search + tight player lock) AND Create Radar (`getTracks`).
+--      - Flies smoothly directly above the player (0.0 deg dead-vertical barrel!)
+--        using sqrt-braking velocity control (up to 10 m/s, zero overshoot).
+--   3. Smooth hysteresis on 0..180 deg self-righting (enter >30 deg, exit <12 deg).
 --
 -- Controls:
+--   F                 : toggle Player Follow (FOLLOW / HOVER)
 --   Space / LeftShift : +1m / -1m target altitude
 --   PageUp / PageDown : +5m / -5m target altitude
 --   Q / E             : rotate Yaw left / right (15 deg)
---   H                 : re-lock current X/Z position
+--   H                 : hold current X/Z position (turns Follow off)
 --   L                 : smooth landing
 --   X / Ctrl+T        : immediate emergency stop (thrusters.release)
 -- ============================================================================
 
-local VERSION          = "3.1"
-local DEFAULT_TARGET_Y = 60.0
-local MAX_CLIMB_VEL    = 3.0   -- m/s max ascent speed
-local MAX_DESCENT_VEL  = 2.2   -- m/s max descent speed
+local VERSION          = "4.0"
+local SENSOR_PIN       = 3     -- Signal 3: Lidar (or Radar) for player tracking
+local DEFAULT_TARGET_Y = 35.0  -- default hover/follow altitude (world Y)
+local MAX_CLIMB_VEL    = 3.5   -- m/s max ascent speed
+local MAX_DESCENT_VEL  = 2.5   -- m/s max descent speed
 local LAND_SPEED       = 0.65  -- m/s landing speed
+local MAX_FOLLOW_SPEED = 10.0  -- m/s max horizontal follow speed
+local BRAKE_DECEL      = 3.5   -- m/s^2 horizontal braking decel
+local LOST_TIMEOUT     = 4.0   -- seconds without player hit before wide search
 local MAX_LOG_TICKS    = 800   -- ~80s at 10 Hz
-local RECOVER_TILT_DEG = 30.0  -- above this tilt, prioritize 100% uprighting
 
--- Attitude PID (critically damped for Ixx=379, Izz=364, Iyy=119 at 10 Hz)
+-- Self-righting hysteresis (0..180 deg recovery)
+local RECOVER_ENTER_DEG = 30.0
+local RECOVER_EXIT_DEG  = 12.0
+
+-- Attitude PID (critically damped for Ixx~405, Izz~389, Iyy~121 at 10 Hz)
 local KP_TILT         = 480.0
 local KD_TILT         = 600.0
 local KP_YAW          = 160.0
 local KD_YAW          = 200.0
-local MAX_TORQUE_TILT = 650.0  -- strong authority for fast 180-deg self-righting
+local MAX_TORQUE_TILT = 650.0
 local MAX_TORQUE_YAW  = 240.0
 
 -- Altitude PID
@@ -49,13 +47,13 @@ local KP_ALT = 1.15
 local KD_ALT = 2.60
 local KI_ALT = 0.28
 
--- Horizontal Position Hold PID
-local KP_POS_DIRECT = 0.85  -- direct RCS axes: crisp & instant!
-local KD_VEL_DIRECT = 2.20
-local MAX_DIRECT_A  = 2.50  -- m/s^2 direct RCS lateral accel
-local KP_POS_TILT   = 0.35  -- fallback tilt axis (only if no RCS on that axis)
-local KD_VEL_TILT   = 1.60
-local MAX_TILT_A    = 1.20
+-- Horizontal Velocity/Position Control (direct 6-DOF RCS, 0 deg tilt!)
+local KP_POS_SPEED = 1.20  -- desired speed per meter of horizontal error
+local KV_DIRECT    = 2.20  -- velocity tracking gain (m/s^2 per m/s error)
+local MAX_DIRECT_A = 4.20  -- max direct RCS lateral accel (m/s^2)
+local KP_POS_TILT  = 0.35  -- fallback tilt axis (only if no RCS on that axis)
+local KD_VEL_TILT  = 1.60
+local MAX_TILT_A   = 1.20
 
 -- ---------- CLI Arguments ----------
 local args = { ... }
@@ -144,12 +142,11 @@ local function computeTiltError(upWorld, desiredUp, fallbackAxis)
   local c = cross(upWorld, desiredUp)
   local cLen = math.sqrt(c.x*c.x + c.y*c.y + c.z*c.z)
   local d = clamp(dot(upWorld, desiredUp), -1.0, 1.0)
-  local angle = math.atan2(cLen, d) -- 0 .. pi radians
+  local angle = math.atan2(cLen, d)
   if cLen > 1e-4 then
     local s = angle / cLen
     return { x = c.x * s, y = c.y * s, z = c.z * s }, math.deg(angle)
   elseif d < 0 then
-    -- Exact 180-deg upside-down singularity: kick cleanly around fallback horizontal axis
     local ax = normalize(fallbackAxis or { x = 1, y = 0, z = 0 })
     return { x = ax.x * math.pi, y = ax.y * math.pi, z = ax.z * math.pi }, 180.0
   else
@@ -197,12 +194,53 @@ local function readTankMb(tank)
   return nil
 end
 
+-- Inspect Signal 3 Sensor (Lidar or Radar)
+local sensorDev = nil
+local sensorKind = "NONE" -- "LIDAR" | "RADAR" | "NONE"
+local lidarMaxRange = 64.0
+local lidarMaxAngle = 85.0
+local lidarMaxRays  = 1024
+
+if cee then
+  local okHP, hasP = pcall(cee.hasPeripheral, SENSOR_PIN)
+  local okPT, pType = pcall(cee.getPeripheralType, SENSOR_PIN)
+  logLine(string.format("PIN %d SENSOR: hasPeriph=%s type=%s",
+    SENSOR_PIN, tostring(okHP and hasP), tostring(okPT and pType)))
+  if okHP and hasP then
+    local okG, dev = pcall(cee.getPeripheral, SENSOR_PIN)
+    if okG and type(dev) == "table" then
+      sensorDev = dev
+      local methods = {}
+      for k, v in pairs(dev) do
+        if type(v) == "function" then methods[#methods + 1] = tostring(k) end
+      end
+      table.sort(methods)
+      logLine("  Pin " .. SENSOR_PIN .. " methods: " .. table.concat(methods, ", "))
+      if type(dev.scan) == "function" then
+        sensorKind = "LIDAR"
+        local okR, mr = pcall(dev.getMaxRange)
+        local okA, ma = pcall(dev.getMaxAngle)
+        local okN, mn = pcall(dev.getMaxScanRays)
+        local okD, ld = pcall(dev.getDirection, "local")
+        if okR and tonumber(mr) then lidarMaxRange = tonumber(mr) end
+        if okA and tonumber(ma) then lidarMaxAngle = tonumber(ma) end
+        if okN and tonumber(mn) then lidarMaxRays  = tonumber(mn) end
+        logLine(string.format("  LIDAR specs: maxRange=%.1f maxAngle=%.1f maxRays=%d dirLocal=%s",
+          lidarMaxRange, lidarMaxAngle, lidarMaxRays, okD and fmtVec(ld) or "nil"))
+      elseif type(dev.getTracks) == "function" then
+        sensorKind = "RADAR"
+        logLine("  RADAR detected on Pin " .. SENSOR_PIN)
+      end
+    end
+  end
+end
+
 do
   local pwr = readPowerStatus()
   local aL = readTankMb(tankL)
   local aR = readTankMb(tankR)
-  logLine(string.format("CEE V=%.2f | FUEL0 L=%s mB R=%s mB",
-    pwr.v or -1, tostring(aL), tostring(aR)))
+  logLine(string.format("CEE V=%.2f | FUEL0 L=%s mB R=%s mB | SENSOR=%s",
+    pwr.v or -1, tostring(aL), tostring(aR), sensorKind))
 end
 
 -- ---------- Ship & Thrusters Dump ----------
@@ -253,7 +291,6 @@ for i, t in ipairs(rawList) do
   if a3 >  0.5 then capPZ = capPZ + mt end
   if a3 < -0.5 then capNZ = capNZ + mt end
 
-  -- Higher regularization on RCS so main liquid thrusters carry steady lift
   local isRcs = (tostring(t.type):find("rcs") ~= nil) or (t.nozzle ~= nil)
   local reg = isRcs and 0.08 or 1e-4
 
@@ -271,10 +308,6 @@ for i, t in ipairs(rawList) do
     invD = 1.0 / denom,
     u    = 0.0,
   }
-
-  logLine(string.format("#%02d id=%s type=%s noz=%s maxT=%.1f obs=%s pos=%s dir=%s trq=%s",
-    i, tostring(t.id), tostring(t.type), tostring(t.nozzle), mt,
-    tostring(t.obstruction), fmtVec(pos), fmtVec(d), fmtVec(qtr)))
 end
 
 local massScale = (rawMass0 > 500 and maxSingleThrust > 0 and maxSingleThrust < 5000) and 0.001 or 1.0
@@ -343,26 +376,185 @@ elseif cliRelY then
 end
 
 local state = {
-  running   = true,
-  mode      = "HOVER",
-  targetX   = p0.x,
-  targetY   = initTargetY,
-  targetZ   = p0.z,
-  curYaw    = getYaw(fwd0),
-  targetYaw = getYaw(fwd0),
-  altInt    = 0.0,
-  tiltDeg   = 0.0,
-  lastErr   = "OK",
-  pwr       = readPowerStatus(),
-  fuelL     = readTankMb(tankL),
-  fuelR     = readTankMb(tankR),
-  landStill = 0,
+  running      = true,
+  mode         = "HOVER", -- "HOVER" | "LAND"
+  followOn     = (sensorKind ~= "NONE"),
+  recovering   = false,
+  curPos       = p0,
+  targetX      = p0.x,
+  targetY      = initTargetY,
+  targetZ      = p0.z,
+  curYaw       = getYaw(fwd0),
+  targetYaw    = getYaw(fwd0),
+  altInt       = 0.0,
+  tiltDeg      = 0.0,
+  lastErr      = "OK",
+  pwr          = readPowerStatus(),
+  fuelL        = readTankMb(tankL),
+  fuelR        = readTankMb(tankR),
+  landStill    = 0,
+  -- Player tracking state
+  playerPos    = nil,
+  playerName   = nil,
+  playerDist   = nil,
+  lastSeenAt   = -999,
+  scanCount    = 0,
+  sensorErr    = "OK",
 }
 
-logLine(string.format("=== FLIGHT START | target=(%.2f, %.2f, %.2f) | yaw0=%.1f deg ===",
-  state.targetX, state.targetY, state.targetZ, math.deg(state.targetYaw)))
-logLine("tick dt mode | posX posY posZ | errX errY errZ | vx vy vz | tilt yaw | wx wy wz | fLoc(x,y,z) tLoc(x,y,z) | ferr terr | main rcs")
+logLine(string.format("=== FLIGHT START | target=(%.2f, %.2f, %.2f) | follow=%s | yaw0=%.1f deg ===",
+  state.targetX, state.targetY, state.targetZ, tostring(state.followOn), math.deg(state.targetYaw)))
+logLine("tick dt mode | posX posY posZ | errX errY errZ | vx vy vz | tilt yaw | fLoc(x,y,z) tLoc(x,y,z) | ferr terr | main rcs | pl")
 flushLog()
+
+-- ---------- Parallel Sensor Coroutine (Signal 3 Lidar / Radar) ----------
+local function sensorLoop()
+  local loggedFirstScan = false
+  while state.running do
+    if sensorDev and state.followOn and state.mode ~= "LAND" and not state.recovering then
+      local now = os.clock()
+      local pos = state.curPos
+      local best = nil
+      local bestDistSq = math.huge
+
+      if sensorKind == "LIDAR" then
+        local locked = state.playerPos and ((now - state.lastSeenAt) < LOST_TIMEOUT)
+        local opts = {
+          range    = math.min(64.0, lidarMaxRange),
+          players  = true,
+          entities = true,
+          blocks   = false,
+          ownShip  = false,
+        }
+
+        if locked then
+          -- Tight high-density tracking cone aimed at player's last known position
+          local dx = state.playerPos.x - pos.x
+          local dy = state.playerPos.y - pos.y
+          local dz = state.playerPos.z - pos.z
+          local dLen = math.sqrt(dx*dx + dy*dy + dz*dz)
+          local okDir, sensorDirW = pcall(sensorDev.getDirection, "world")
+          local aimAngle = math.min(20.0, lidarMaxAngle)
+          if dLen > 1.0 and okDir and type(sensorDirW) == "table" then
+            local aim = { x = dx / dLen, y = dy / dLen, z = dz / dLen }
+            local sDir = normalize(sensorDirW)
+            local offDeg = math.deg(math.acos(clamp(dot(aim, sDir), -1.0, 1.0)))
+            if offDeg + aimAngle < 88.0 then
+              opts.direction = aim
+              opts.frame = "world"
+              opts.angle = aimAngle
+              opts.rays  = math.min(384, lidarMaxRays)
+            else
+              -- Player near edge of sensor FOV: use wide cone along sensor axis
+              opts.angle = math.min(80.0, lidarMaxAngle)
+              opts.rays  = math.min(768, lidarMaxRays)
+            end
+          else
+            opts.angle = math.min(80.0, lidarMaxAngle)
+            opts.rays  = math.min(768, lidarMaxRays)
+          end
+        else
+          -- Wide search cone along sensor axis
+          opts.angle = math.min(80.0, lidarMaxAngle)
+          opts.rays  = math.min(768, lidarMaxRays)
+        end
+
+        local ok, hits = pcall(sensorDev.scan, opts)
+        state.scanCount = state.scanCount + 1
+        if ok and type(hits) == "table" then
+          state.sensorErr = "OK(" .. #hits .. ")"
+          if not loggedFirstScan then
+            loggedFirstScan = true
+            logLine(string.format("SENSOR FIRST SCAN: ok=true hits=%d sample=%s",
+              #hits, hits[1] and textutils.serialize(hits[1]):gsub("\n", " ") or "nil"))
+            flushLog()
+          end
+          for _, h in ipairs(hits) do
+            local ent = h.entity
+            local hType = string.lower(tostring(h.type or ""))
+            local eType = ent and string.lower(tostring(ent.type or ent.id or "")) or ""
+            local isPlayer = (hType == "player") or (eType == "minecraft:player") or (ent and ent.name ~= nil and eType:find("player") ~= nil)
+            if isPlayer then
+              local p = (ent and ent.position) or h.position
+              if p and p.x then
+                local dx = p.x - pos.x
+                local dy = p.y - pos.y
+                local dz = p.z - pos.z
+                local d2 = dx*dx + dy*dy + dz*dz
+                if d2 < bestDistSq then
+                  bestDistSq = d2
+                  best = {
+                    x = p.x, y = p.y, z = p.z,
+                    name = (ent and ent.name) or "player",
+                    dist = math.sqrt(d2),
+                  }
+                end
+              end
+            end
+          end
+        else
+          state.sensorErr = "ERR:" .. tostring(hits)
+          if not loggedFirstScan then
+            loggedFirstScan = true
+            logLine("SENSOR SCAN ERR: " .. tostring(hits))
+            flushLog()
+          end
+        end
+
+      elseif sensorKind == "RADAR" then
+        local ok, tracks = pcall(sensorDev.getTracks)
+        state.scanCount = state.scanCount + 1
+        if ok and type(tracks) == "table" then
+          state.sensorErr = "OK(" .. #tracks .. ")"
+          for _, t in ipairs(tracks) do
+            local cat = string.upper(tostring(t.category or ""))
+            local et  = string.lower(tostring(t.entityType or ""))
+            if (cat == "PLAYER" or et == "minecraft:player") and t.position then
+              local dx = (t.position.x or 0) - pos.x
+              local dy = (t.position.y or 0) - pos.y
+              local dz = (t.position.z or 0) - pos.z
+              local d2 = dx*dx + dy*dy + dz*dz
+              if d2 < bestDistSq then
+                bestDistSq = d2
+                best = {
+                  x = t.position.x or 0,
+                  y = t.position.y or 0,
+                  z = t.position.z or 0,
+                  name = tostring(t.name or t.id or "player"),
+                  dist = math.sqrt(d2),
+                }
+              end
+            end
+          end
+        else
+          state.sensorErr = "ERR:" .. tostring(tracks)
+        end
+      end
+
+      if best then
+        local wasNew = (state.playerPos == nil)
+        state.playerPos  = { x = best.x, y = best.y, z = best.z }
+        state.playerName = best.name
+        state.playerDist = best.dist
+        state.lastSeenAt = now
+        -- Smoothly update horizontal target to player's X/Z
+        state.targetX = best.x
+        state.targetZ = best.z
+        if wasNew then
+          logLine(string.format("LOCKED PLAYER %s at (%.2f, %.2f, %.2f) dist=%.1fm",
+            tostring(best.name), best.x, best.y, best.z, best.dist))
+          flushLog()
+        end
+      elseif state.playerPos and (now - state.lastSeenAt) > LOST_TIMEOUT then
+        logLine("LOST PLAYER LOCK (holding last position)")
+        flushLog()
+        state.playerPos  = nil
+        state.playerDist = nil
+      end
+    end
+    sleep(0.20)
+  end
+end
 
 -- ---------- Main Control Loop (10 Hz) ----------
 local function flightLoop()
@@ -386,6 +578,7 @@ local function flightLoop()
     prevClock = now
 
     local pos       = st.position
+    state.curPos    = pos
     local angVelDeg = st.angularVelocity or { x = 0, y = 0, z = 0 }
     local q         = st.orientation
     local mass      = (tonumber(st.mass) or rawMass0) * massScale
@@ -417,11 +610,15 @@ local function flightLoop()
     local errZ = state.targetZ - pos.z
 
     local tiltDegNow = math.deg(math.acos(clamp(upWorld.y, -1.0, 1.0)))
-    local isRecovering = (tiltDegNow > RECOVER_TILT_DEG)
+    if not state.recovering and tiltDegNow > RECOVER_ENTER_DEG then
+      state.recovering = true
+    elseif state.recovering and tiltDegNow < RECOVER_EXIT_DEG then
+      state.recovering = false
+    end
 
     -- Altitude controller
     local ay
-    if state.mode == "LAND" and not isRecovering then
+    if state.mode == "LAND" and not state.recovering then
       ay = clamp((-LAND_SPEED - vy) * KD_ALT, -3.0, 3.0)
       if math.abs(vy) < 0.08 and tick > 20 then
         state.landStill = state.landStill + 1
@@ -434,22 +631,18 @@ local function flightLoop()
         state.landStill = 0
       end
     else
-      -- Tight anti-windup: only integrate inside final 2m band when nearly stopped
-      if not isRecovering and math.abs(errY) < 2.0 and math.abs(vy) < 1.2 then
+      if not state.recovering and math.abs(errY) < 2.0 and math.abs(vy) < 1.2 then
         state.altInt = clamp(state.altInt + errY * dt, -2.5, 2.5)
       end
       local desiredVy = clamp(errY * KP_ALT, -MAX_DESCENT_VEL, MAX_CLIMB_VEL)
       ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -4.0, 5.0)
     end
 
-    -- Compute desired world force & desiredUp
+    -- Compute desired forces & desiredUp
     local fLocX, fLocY, fLocZ
     local desiredUp
 
-    if isRecovering then
-      -- FULL 0..180 DEG SELF-RIGHTING MODE:
-      -- Project vertical hover force into ship-local frame (so even upside-down,
-      -- -Y RCS holds altitude while full torque flips the cannon upright!)
+    if state.recovering then
       desiredUp = { x = 0, y = 1, z = 0 }
       local fWorld = { x = 0, y = mass * (gMag + clamp(ay, -2.0, 3.0)), z = 0 }
       local fLoc = quatRotateInv(q, fWorld)
@@ -458,27 +651,41 @@ local function flightLoop()
       local xHoriz = normalize({ x = xAxisW.x, y = 0, z = xAxisW.z })
       local zHoriz = normalize({ x = zAxisW.x, y = 0, z = zAxisW.z })
 
-      local errLocX = errX * xHoriz.x + errZ * xHoriz.z
-      local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
-      local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
-      local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
+      -- Smooth sqrt-braking horizontal velocity target (zero overshoot even at 10 m/s!)
+      local hDist = math.sqrt(errX * errX + errZ * errZ)
+      local desVxW, desVzW = 0.0, 0.0
+      if hDist > 0.02 then
+        local brakeSpd = math.sqrt(2.0 * BRAKE_DECEL * hDist)
+        local desSpd   = math.min(MAX_FOLLOW_SPEED, hDist * KP_POS_SPEED, brakeSpd)
+        desVxW = (errX / hDist) * desSpd
+        desVzW = (errZ / hDist) * desSpd
+      end
+
+      local dVx = desVxW - vx
+      local dVz = desVzW - vz
+      local dVLocX = dVx * xHoriz.x + dVz * xHoriz.z
+      local dVLocZ = dVx * zHoriz.x + dVz * zHoriz.z
 
       local tiltAx, tiltAz = 0.0, 0.0
       fLocX, fLocZ = 0.0, 0.0
 
       if hasDirectX then
-        local aLocX = clamp(errLocX * KP_POS_DIRECT - velLocX * KD_VEL_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
+        local aLocX = clamp(dVLocX * KV_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
         fLocX = mass * aLocX
       else
+        local errLocX = errX * xHoriz.x + errZ * xHoriz.z
+        local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
         local aLocX = clamp(errLocX * KP_POS_TILT - velLocX * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
         tiltAx = tiltAx + xHoriz.x * aLocX
         tiltAz = tiltAz + xHoriz.z * aLocX
       end
 
       if hasDirectZ then
-        local aLocZ = clamp(errLocZ * KP_POS_DIRECT - velLocZ * KD_VEL_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
+        local aLocZ = clamp(dVLocZ * KV_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
         fLocZ = mass * aLocZ
       else
+        local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
+        local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
         local aLocZ = clamp(errLocZ * KP_POS_TILT - velLocZ * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
         tiltAx = tiltAx + zHoriz.x * aLocZ
         tiltAz = tiltAz + zHoriz.z * aLocZ
@@ -495,7 +702,7 @@ local function flightLoop()
     local fwdWorld = (st.computerAxes and st.computerAxes.right) or xAxisW
     local curYaw   = getYaw(fwdWorld)
     state.curYaw   = curYaw
-    local yawErr   = isRecovering and 0.0 or wrapAngle(state.targetYaw - curYaw)
+    local yawErr   = state.recovering and 0.0 or wrapAngle(state.targetYaw - curYaw)
 
     local torqueW = {
       x = clamp(tiltErr.x * KP_TILT - wx * KD_TILT, -MAX_TORQUE_TILT, MAX_TORQUE_TILT),
@@ -515,19 +722,22 @@ local function flightLoop()
       state.fuelR = readTankMb(tankR)
     end
 
-    local modeLabel = isRecovering and "FLIP!" or state.mode
+    local modeLabel = state.recovering and "FLIP!"
+      or (state.mode == "LAND" and "LAND")
+      or (state.followOn and (state.playerPos and "TRACK" or "SRCH") or "HOVER")
+
     if tick <= MAX_LOG_TICKS then
+      local plStr = state.playerPos and string.format("%.1fm", state.playerDist or 0) or "-"
       logLine(string.format(
-        "%04d %.2f %-5s | %.2f %.2f %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f %.0f | %+.2f %+.2f %+.2f | (%+.0f,%.0f,%+.0f) (%+.1f,%+.1f,%+.1f) | %.1f %.1f | %.0f %.0f",
+        "%04d %.2f %-5s | %.2f %.2f %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f %.0f | (%+.0f,%.0f,%+.0f) (%+.1f,%+.1f,%+.1f) | %.1f %.1f | %.0f %.0f | %s",
         tick, dt, modeLabel,
         pos.x, pos.y, pos.z,
         errX, errY, errZ,
         vx, vy, vz,
         state.tiltDeg, math.deg(curYaw),
-        wx, wy, wz,
         fLocX, fLocY, fLocZ,
         tLoc.x, tLoc.y, tLoc.z,
-        ferr, terr, mainSum, rcsSum
+        ferr, terr, mainSum, rcsSum, plStr
       ))
       if tick % 15 == 0 then flushLog() end
     end
@@ -535,16 +745,20 @@ local function flightLoop()
     if tick % 8 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== ORBITAL CANNON v" .. VERSION .. " (6-DOF) ===")
-      print(string.format("Mode: %-5s | dt: %.2fs | Tilt: %.1f deg", modeLabel, dt, state.tiltDeg))
+      print("=== ORBITAL CANNON v" .. VERSION .. " ===")
+      print(string.format("Mode: %-5s | dt:%.2fs | Tilt:%.1f", modeLabel, dt, state.tiltDeg))
       print(string.format("Y: %.2f / %.1f (Vy %+.2f)", pos.y, state.targetY, vy))
-      print(string.format("Err X:%+.2f Z:%+.2f | Yaw:%.0f", errX, errZ, math.deg(curYaw)))
-      print(string.format("Main:%.0f RCS:%.0f pN | %s", mainSum, rcsSum, state.lastErr))
+      print(string.format("Err X:%+.2f Z:%+.2f | Main:%.0f RCS:%.0f", errX, errZ, mainSum, rcsSum))
+      if state.playerPos then
+        print(string.format("Target: %s (%.1fm) %s", tostring(state.playerName or "PL"), state.playerDist or 0, state.sensorErr))
+      else
+        print(string.format("Sensor(%s): %s | scans:%d", sensorKind, state.sensorErr, state.scanCount))
+      end
       print(string.format("V:%s | Fuel L:%s R:%s",
         state.pwr.v and string.format("%.0fV", state.pwr.v) or "-",
         state.fuelL and string.format("%.0fk", state.fuelL / 1000) or "-",
         state.fuelR and string.format("%.0fk", state.fuelR / 1000) or "-"))
-      print("[Spc/Shf]+-1m [PgU/D]+-5m [Q/E]Yaw [L]Land [X]Off")
+      print("[F]Follow [Spc/Shf]+-1m [Q/E]Yaw [L]Land [X]Off")
     end
   end
 end
@@ -558,7 +772,11 @@ local function keyLoop()
       break
     elseif key == keys.l then
       state.mode = "LAND"
+      state.followOn = false
       state.landStill = 0
+    elseif key == keys.f then
+      state.mode = "HOVER"
+      state.followOn = not state.followOn
     elseif key == keys.space then
       state.mode = "HOVER"
       state.targetY = state.targetY + 1.0
@@ -576,6 +794,8 @@ local function keyLoop()
     elseif key == keys.e then
       state.targetYaw = wrapAngle(state.targetYaw - math.rad(15))
     elseif key == keys.h then
+      state.mode = "HOVER"
+      state.followOn = false
       local stNow = ship.getState()
       if stNow and stNow.position then
         state.targetX = stNow.position.x
@@ -587,7 +807,7 @@ end
 
 -- ---------- Run with Safe Cleanup ----------
 local okRun, errRun = pcall(function()
-  parallel.waitForAny(flightLoop, keyLoop)
+  parallel.waitForAny(flightLoop, sensorLoop, keyLoop)
 end)
 
 pcall(thrusters.release)
