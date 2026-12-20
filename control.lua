@@ -13,7 +13,7 @@
 --   - Clickable Quick-Action Buttons + Command Prompt
 -- ============================================================================
 
-local VERSION       = "5.6"
+local VERSION       = "5.7"
 local RADIO_CHANNEL = 77
 local RADIO_PIN     = 1      -- Signal 1: Radio Modem
 local YAW_PIN       = 2      -- Signal 2: Horizontal (Yaw) Controller
@@ -193,9 +193,9 @@ local dish = {
   yawCmd      = 0.0,
   pitchCmd    = 25.0,
   yawSign     = 1.0,  -- flip via 'invy' if horizontal axis is inverted
-  pitchSign   = 1.0,  -- flip via 'invp' if vertical axis is inverted
-  yawOffset   = 0.0,  -- adjust via 'offy <deg>' (0/90/180/-90) to match dish facing
-  pitchOffset = 0.0,  -- adjust via 'offp <deg>' if needed
+  pitchSign   = -1.0, -- inverted by default (flip via 'invp' if needed)
+  yawOffset   = 0.0,  -- adjust via 'offy <deg>' (only for ANGLE controllers)
+  pitchOffset = 0.0,  -- adjust via 'offp <deg>' (only for ANGLE controllers)
   lastBrgY    = nil,
   lastBrgP    = nil,
   lastAimAt   = -999,
@@ -578,8 +578,10 @@ end
 -- ---------- Autonomous Dish Auto-Track & Sweep Coroutine ----------
 local function dishTrackLoop()
   local lastScanStepAt = -999
-  local lastStateTick = -1
-  local logTick = 0
+  local lastGearYawAt  = -999
+  local lastGearPitchAt = -999
+  local lastStateTick  = -1
+  local logTick        = 0
 
   while running do
     local now = os.clock()
@@ -608,7 +610,7 @@ local function dishTrackLoop()
       end
     end
 
-    -- 2) Read absolute RF bearing (worldYaw, worldPitch) directly from CEE Radio!
+    -- 2) Read RF bearing relative to the dish on the Sable bearing!
     if radioKind == "CEE_RADIO" and radioDev.getLastBearing then
       local ok, by, bp, _, bd, bm = pcall(radioDev.getLastBearing)
       if ok and tonumber(by) and tonumber(bp) then
@@ -619,8 +621,10 @@ local function dishTrackLoop()
         if tonumber(bm) then lastMargin = tonumber(bm) end
       end
       if logTick % 15 == 1 then
-        logLine(string.format("TRACK: brgY=%s brgP=%s dist=%s m=%s | scan=%s | cmdY=%.1f cmdP=%.1f",
-          tostring(dish.lastBrgY), tostring(dish.lastBrgP), tostring(lastDist), tostring(lastMargin),
+        logLine(string.format("TRACK: errY=%.1f errP=%.1f dist=%s m=%s | scan=%s | Y=%.1f P=%.1f",
+          dish.lastBrgY and wrap180(dish.lastBrgY) or 0,
+          dish.lastBrgP or 0,
+          tostring(lastDist), tostring(lastMargin),
           tostring(dish.scanning), dish.yawCmd, dish.pitchCmd))
         flushLog()
       end
@@ -628,27 +632,58 @@ local function dishTrackLoop()
 
     if dish.autoTrack and (yawDev or pitchDev) then
       if dish.lastBrgY and dish.lastBrgP and not dish.scanning then
-        -- === DIRECT ABSOLUTE LOCKED TRACKING (never spins away while locked!) ===
-        local goalYaw   = (dish.yawOffset   + dish.yawSign   * dish.lastBrgY) % 360.0
-        local goalPitch = clamp(dish.pitchOffset + dish.pitchSign * dish.lastBrgP, PITCH_MIN_DEG, PITCH_MAX_DEG)
+        -- === SMOOTH CLOSED-LOOP RELATIVE TRACKING ===
+        -- On a rotating Sable bearing, wrap180(brgY) and brgP are the angular errors to the target!
+        local errY = wrap180(dish.lastBrgY)
+        local errP = clamp(dish.lastBrgP, -85.0, 85.0)
 
-        if yawKind == "ANGLE" or pitchKind == "ANGLE" or yawKind == "GEAR" or pitchKind == "GEAR" then
-          local dY = math.abs(wrap180(goalYaw - dish.yawCmd))
-          local dP = math.abs(goalPitch - dish.pitchCmd)
-          local thresh = (yawKind == "GEAR" or pitchKind == "GEAR") and 2.0 or 0.5
-          if dY > thresh or dP > thresh then
-            setDishAngles(goalYaw, goalPitch)
+        -- Horizontal (Yaw) axis
+        if yawDev and yawKind == "GEAR" then
+          local okR, busy = pcall(yawDev.isRunning)
+          if okR and not busy and (now - lastGearYawAt) >= 0.45 and math.abs(errY) > 2.0 then
+            local step = clamp(dish.yawSign * errY * 0.60, -18.0, 18.0)
+            local deg = math.floor(math.abs(step) + 0.5)
+            if deg >= 1 then
+              local dir = (step >= 0) and 1 or -1
+              local ok, err = pcall(yawDev.rotate, deg, dir)
+              if ok then
+                dish.yawCmd = (dish.yawCmd + dir * deg) % 360
+                lastGearYawAt = now
+                logLine(string.format("GEAR YAW err=%.1f -> rotate(%d, %d) | Y=%.0f", errY, deg, dir, dish.yawCmd))
+                flushLog()
+              end
+            end
           end
-        end
-
-        if yawDev and yawKind == "SPEED" then
-          local errY = wrap180(goalYaw - readCtrlAngle(yawDev, yawKind, dish.yawCmd))
-          local rpm = (math.abs(errY) > AIM_DEADBAND_DEG) and clamp(errY * 0.8, -32, 32) or 0
+        elseif yawDev and yawKind == "ANGLE" then
+          local goalY = (dish.yawOffset + dish.yawSign * dish.lastBrgY) % 360.0
+          if math.abs(wrap180(goalY - dish.yawCmd)) > 0.5 then setDishAngles(goalY, nil) end
+        elseif yawDev and yawKind == "SPEED" then
+          local rpm = (math.abs(errY) > 2.0) and clamp(dish.yawSign * errY * 0.7, -32, 32) or 0
           pcall(yawDev.setTargetSpeed, rpm)
         end
-        if pitchDev and pitchKind == "SPEED" then
-          local errP = goalPitch - readCtrlAngle(pitchDev, pitchKind, dish.pitchCmd)
-          local rpm = (math.abs(errP) > AIM_DEADBAND_DEG) and clamp(errP * 0.8, -24, 24) or 0
+
+        -- Vertical (Pitch) axis
+        if pitchDev and pitchKind == "GEAR" then
+          local okR, busy = pcall(pitchDev.isRunning)
+          if okR and not busy and (now - lastGearPitchAt) >= 0.45 and math.abs(errP) > 2.0 then
+            local step = clamp(dish.pitchSign * errP * 0.60, -14.0, 14.0)
+            local deg = math.floor(math.abs(step) + 0.5)
+            if deg >= 1 then
+              local dir = (step >= 0) and 1 or -1
+              local ok, err = pcall(pitchDev.rotate, deg, dir)
+              if ok then
+                dish.pitchCmd = clamp(dish.pitchCmd + dir * deg, -90.0, 90.0)
+                lastGearPitchAt = now
+                logLine(string.format("GEAR PITCH err=%.1f -> rotate(%d, %d) | P=%.0f", errP, deg, dir, dish.pitchCmd))
+                flushLog()
+              end
+            end
+          end
+        elseif pitchDev and pitchKind == "ANGLE" then
+          local goalP = clamp(dish.pitchOffset + dish.pitchSign * dish.lastBrgP, PITCH_MIN_DEG, PITCH_MAX_DEG)
+          if math.abs(goalP - dish.pitchCmd) > 0.5 then setDishAngles(nil, goalP) end
+        elseif pitchDev and pitchKind == "SPEED" then
+          local rpm = (math.abs(errP) > 2.0) and clamp(dish.pitchSign * errP * 0.7, -24, 24) or 0
           pcall(pitchDev.setTargetSpeed, rpm)
         end
 
