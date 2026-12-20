@@ -4,9 +4,15 @@
 
 ## Быстрый запуск на компьютере
 
-Первый запуск (скачает `update.lua`, затем `orbital.lua` и сразу запустит):
+Первый запуск (одной командой, скачает `orbital.lua` и сразу запустит):
 ```
-wget https://raw.githubusercontent.com/mah0isto1-max/orbitalgun/main/update.lua update.lua && update
+wget run https://raw.githubusercontent.com/mah0isto1-max/orbitalgun/main/update.lua
+```
+
+Или сохранить загрузчик `update.lua` навсегда (2 команды):
+```
+wget https://raw.githubusercontent.com/mah0isto1-max/orbitalgun/main/update.lua update.lua
+update
 ```
 
 Последующие обновления и запуски:
