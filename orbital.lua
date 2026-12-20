@@ -10,16 +10,16 @@
 --      - Locks onto a single Red Wool pad cluster (no jumping between pads).
 -- ============================================================================
 
-local VERSION           = "4.4"
+local VERSION           = "4.5"
 local SENSOR_PINS       = { 3, 4 } -- Signal 3 & Signal 4: Lidars / Radar
 local LAND_BLOCK_ID     = "minecraft:red_wool"
-local LIDAR_BOTTOM_OFF  = 4.0   -- blocks of cannon barrel extending BELOW the Lidars
+local LIDAR_BOTTOM_OFF  = 0.70  -- m from Lidars to ground when resting on ground (calibrated from log: pos0.y=5.98, pos.y-agl=5.28)
 local DEFAULT_TARGET_Y  = 35.0  -- default hover/follow altitude (world Y)
 local MAX_CLIMB_VEL     = 3.5   -- m/s max ascent speed
 local MAX_DESCENT_VEL   = 2.8   -- m/s normal descent speed
 local LAND_FAST_SPEED   = 4.5   -- m/s fast descent above 18m clearance
 local LAND_SLOW_CLEAR   = 18.0  -- m clearance (15-20 blocks) to begin slow descent
-local LAND_TOUCH_CLEAR  = 0.35  -- m clearance cutoff for immediate engine stop
+local LAND_TOUCH_CLEAR  = 0.35  -- m clearance cutoff (~0.35 blocks above ground, max <1 block)
 local MAX_FOLLOW_SPEED  = 10.0  -- m/s max horizontal follow speed
 local BRAKE_DECEL       = 1.4   -- m/s^2 smooth zero-overshoot horizontal braking
 local YAW_TURN_RATE     = math.rad(100.0) -- rad/s max auto-turn yaw rate
