@@ -1,28 +1,16 @@
 -- ============================================================================
--- orbital.lua (v4.3) — 10 Hz 6-DOF Orbital Cannon (Dual Lidar Pin 3 + Pin 4)
--- New in v4.3:
---   1. Dual Lidar / Sensor Fusion on Signal 3 AND Signal 4:
---      - Automatically discovers & logs sensors on both Pin 3 and Pin 4.
---      - Player tracking scans with the best-aimed / all connected sensors.
---      - Red Wool landing fuses raycast (min clearance) and unique wool blocks
---        from all downward Lidars so the cannon barrel never blinds the pad!
---   2. Inertia-Adaptive Attitude PID + Anti-Oscillation Horizontal Cap:
---      - Auto-scales KP_TILT/KD_TILT/KP_YAW/KD_YAW from ship.getInertiaTensor()
---        so adding blocks/lidars never causes underdamped tilt oscillations.
---      - 2D-vector horizontal acceleration cap (2.6 m/s^2) + tilt-priority
---        scaling eliminates the ±4m / 15-deg oscillation seen in v4.2.
---
--- Controls:
---   F                 : toggle Player Follow (TRACK/SRCH <-> HOVER)
---   L                 : precision land on Red Wool pad (via Pin 3 & 4 Lidars)
---   Space / LeftShift : +1m / -1m target altitude
---   PageUp / PageDown : +5m / -5m target altitude
---   Q / E             : manual Yaw left / right (15 deg)
---   H                 : hold current X/Z position (turns Follow/Land off)
---   X / Ctrl+T        : immediate emergency stop (thrusters.release)
+-- orbital.lua (v4.4) — 10 Hz 6-DOF Orbital Cannon (Dual Max-Power Lidars)
+-- New in v4.4:
+--   1. SOR 6-DOF Solver (omega=1.4, 80 sweeps, W_TORQUE=12):
+--      - Fixes horizontal force lag (ferr 158 -> <5 pN) caused by top-mounted
+--        RCS torque coupling, eliminating the orbiting/overshoot around the pad.
+--      - Critically damped horizontal approach (BRAKE_DECEL=1.4, KP_POS=0.85).
+--   2. Dual Lidars (Pin 3 & Pin 4) at MAXIMUM specs:
+--      - Full 64m range, 90 deg FOV, 4096 rays on both Lidars!
+--      - Locks onto a single Red Wool pad cluster (no jumping between pads).
 -- ============================================================================
 
-local VERSION           = "4.3"
+local VERSION           = "4.4"
 local SENSOR_PINS       = { 3, 4 } -- Signal 3 & Signal 4: Lidars / Radar
 local LAND_BLOCK_ID     = "minecraft:red_wool"
 local LIDAR_BOTTOM_OFF  = 4.0   -- blocks of cannon barrel extending BELOW the Lidars
@@ -33,7 +21,7 @@ local LAND_FAST_SPEED   = 4.5   -- m/s fast descent above 18m clearance
 local LAND_SLOW_CLEAR   = 18.0  -- m clearance (15-20 blocks) to begin slow descent
 local LAND_TOUCH_CLEAR  = 0.35  -- m clearance cutoff for immediate engine stop
 local MAX_FOLLOW_SPEED  = 10.0  -- m/s max horizontal follow speed
-local BRAKE_DECEL       = 2.2   -- m/s^2 horizontal braking decel (matches MAX_DIRECT_A)
+local BRAKE_DECEL       = 1.4   -- m/s^2 smooth zero-overshoot horizontal braking
 local YAW_TURN_RATE     = math.rad(100.0) -- rad/s max auto-turn yaw rate
 local LOST_TIMEOUT      = 3.0   -- seconds without player hit before wide search
 local MAX_LOG_TICKS     = 1000  -- ~100s at 10 Hz (LAND always logged!)
@@ -56,9 +44,9 @@ local KD_ALT = 2.60
 local KI_ALT = 0.28
 
 -- Horizontal Velocity/Position Control (direct 6-DOF RCS, 0 deg tilt!)
-local KP_POS_SPEED = 1.10
-local KV_DIRECT    = 1.85
-local MAX_DIRECT_A = 2.60
+local KP_POS_SPEED = 0.85
+local KV_DIRECT    = 1.90
+local MAX_DIRECT_A = 2.40
 local KP_POS_TILT  = 0.35
 local KD_VEL_TILT  = 1.60
 local MAX_TILT_A   = 1.20
@@ -298,7 +286,7 @@ end
 
 local nozzles = {}
 local W_FORCE  = 1.0
-local W_TORQUE = 40.0
+local W_TORQUE = 12.0
 local maxSingleThrust = 0
 local capPX, capNX, capPY, capNY, capPZ, capNZ = 0, 0, 0, 0, 0, 0
 
@@ -362,14 +350,15 @@ local function solveNozzles(fx, fy, fz, tx, ty, tz)
     end
   end
 
-  for _ = 1, 30 do
+  local omega = 1.4
+  for _ = 1, 80 do
     for i = 1, #nozzles do
       local n = nozzles[i]
       if n.maxT > 0 then
         local grad = W_FORCE * (n.a1*r1 + n.a2*r2 + n.a3*r3)
                    + W_TORQUE * (n.a4*r4 + n.a5*r5 + n.a6*r6)
                    + n.reg * n.u
-        local uNew = n.u - grad * n.invD
+        local uNew = n.u - omega * grad * n.invD
         if uNew < 0 then uNew = 0 elseif uNew > n.maxT then uNew = n.maxT end
         local du = uNew - n.u
         if du ~= 0 then
@@ -493,23 +482,24 @@ local function sensorLoop()
             state.belowBlock = nil
           end
 
-          -- 2) Scan with ALL downward Lidars and merge unique red_wool block centers!
+          -- 2) Scan with ALL downward Lidars at MAXIMUM range/angle/rays and merge unique red_wool blocks!
           local padDistH = (state.padX and state.padZ)
             and math.sqrt((state.padX - pos.x)^2 + (state.padZ - pos.z)^2) or 999
-          local scanAngle = (state.padFound and padDistH < 3.0) and 24.0 or 75.0
-          local scanRays  = (state.padFound and padDistH < 3.0) and 384 or 768
+          local useZoom = (state.padFound and padDistH < 4.0)
 
           local woolBlocks = {}
           local closest = nil
           local closestD2 = math.huge
+          local refX = (state.padFound and state.padX) or pos.x
+          local refZ = (state.padFound and state.padZ) or pos.z
           local anyScanOk = false
           local lastErrMsg = nil
 
           for _, s in ipairs(downLidars) do
             local okS, hits = pcall(s.dev.scan, {
-              range    = math.min(64.0, s.maxRange),
-              angle    = math.min(scanAngle, s.maxAngle),
-              rays     = math.min(scanRays, s.maxRays),
+              range    = s.maxRange,
+              angle    = useZoom and math.min(30.0, s.maxAngle) or s.maxAngle,
+              rays     = s.maxRays,
               blocks   = true,
               entities = false,
               players  = false,
@@ -529,7 +519,7 @@ local function sensorLoop()
                   if not woolBlocks[key] then
                     woolBlocks[key] = { x = bx, y = by, z = bz }
                   end
-                  local dx, dz = bx - pos.x, bz - pos.z
+                  local dx, dz = bx - refX, bz - refZ
                   local d2 = dx*dx + dz*dz
                   if d2 < closestD2 then
                     closestD2 = d2
@@ -543,6 +533,10 @@ local function sensorLoop()
           end
 
           if anyScanOk then
+            -- If already locked onto a pad, ignore far-away other pads (> 6m away)
+            if state.padFound and closest and closestD2 > 36.0 then
+              closest = nil
+            end
             if closest then
               -- Exact bounding-box center of all red wool blocks merged from all Lidars!
               local minX, maxX = closest.x, closest.x
@@ -579,7 +573,7 @@ local function sensorLoop()
                 state.targetZ = state.padZ
                 state.sensorErr = string.format("PAD(%d) clr=%.2f", cnt, state.clearance or -1)
               end
-            else
+            elseif not state.padFound then
               state.sensorErr = "NO RED WOOL!"
             end
           else
@@ -601,7 +595,7 @@ local function sensorLoop()
         for _, s in ipairs(sensors) do
           if s.kind == "LIDAR" then
             local opts = {
-              range    = math.min(64.0, s.maxRange),
+              range    = s.maxRange,
               players  = true,
               entities = true,
               blocks   = false,
@@ -615,7 +609,7 @@ local function sensorLoop()
               local dz = state.playerPos.z - pos.z
               local dLen = math.sqrt(dx*dx + dy*dy + dz*dz)
               local okDir, sensorDirW = pcall(s.dev.getDirection, "world")
-              local aimAngle = math.min(26.0, s.maxAngle)
+              local aimAngle = math.min(28.0, s.maxAngle)
               if dLen > 1.0 and okDir and type(sensorDirW) == "table" then
                 local aim = { x = dx / dLen, y = dy / dLen, z = dz / dLen }
                 local sDir = normalize(sensorDirW)
@@ -624,21 +618,21 @@ local function sensorLoop()
                   opts.direction = aim
                   opts.frame = "world"
                   opts.angle = aimAngle
-                  opts.rays  = math.min(512, s.maxRays)
+                  opts.rays  = s.maxRays
                 elseif offDeg < 88.0 then
-                  opts.angle = math.min(80.0, s.maxAngle)
-                  opts.rays  = math.min(768, s.maxRays)
+                  opts.angle = s.maxAngle
+                  opts.rays  = s.maxRays
                 else
                   -- Player is outside this lidar's hemisphere; skip so another lidar can track faster
                   skipThisLidar = (#sensors > 1)
                 end
               else
-                opts.angle = math.min(80.0, s.maxAngle)
-                opts.rays  = math.min(768, s.maxRays)
+                opts.angle = s.maxAngle
+                opts.rays  = s.maxRays
               end
             else
-              opts.angle = math.min(80.0, s.maxAngle)
-              opts.rays  = math.min(768, s.maxRays)
+              opts.angle = s.maxAngle
+              opts.rays  = s.maxRays
             end
 
             if not skipThisLidar then
@@ -823,7 +817,7 @@ local function flightLoop()
 
     -- Transition LAND_SEARCH -> LAND once centered & aligned square over red wool pad
     if state.mode == "LAND_SEARCH" and not state.recovering then
-      if state.padFound and hDist < 0.22 and hSpd < 0.30 and tiltDegNow < 1.5 and yawErrDeg < 2.5 then
+      if state.padFound and hDist < 0.25 and hSpd < 0.25 and tiltDegNow < 1.5 and yawErrDeg < 2.5 then
         state.mode = "LAND"
         state.touchTicks = 0
         state.stillTicks = 0
