@@ -13,7 +13,7 @@
 --   - Clickable Quick-Action Buttons + Command Prompt
 -- ============================================================================
 
-local VERSION       = "5.5"
+local VERSION       = "5.6"
 local RADIO_CHANNEL = 77
 local RADIO_PIN     = 1      -- Signal 1: Radio Modem
 local YAW_PIN       = 2      -- Signal 2: Horizontal (Yaw) Controller
@@ -255,6 +255,8 @@ local function setDishAngles(yawDeg, pitchDeg)
           local ok, err = pcall(yawDev.rotate, steps, dir)
           if ok then
             dish.yawCmd = (dish.yawCmd + dir * steps) % 360
+            logLine(string.format("GEAR YAW rotate(%d, %d) -> %.1f", steps, dir, dish.yawCmd))
+            flushLog()
           else
             logLine("YAW rotate ERR: " .. tostring(err)); flushLog()
           end
@@ -280,6 +282,8 @@ local function setDishAngles(yawDeg, pitchDeg)
           local ok, err = pcall(pitchDev.rotate, steps, dir)
           if ok then
             dish.pitchCmd = clamp(dish.pitchCmd + dir * steps, PITCH_MIN_DEG, PITCH_MAX_DEG)
+            logLine(string.format("GEAR PITCH rotate(%d, %d) -> %.1f", steps, dir, dish.pitchCmd))
+            flushLog()
           else
             logLine("PITCH rotate ERR: " .. tostring(err)); flushLog()
           end
@@ -574,29 +578,45 @@ end
 -- ---------- Autonomous Dish Auto-Track & Sweep Coroutine ----------
 local function dishTrackLoop()
   local lastScanStepAt = -999
+  local lastStateTick = -1
   local logTick = 0
 
   while running do
     local now = os.clock()
     logTick = logTick + 1
 
-    -- Read absolute RF bearing (worldYaw, worldPitch) directly from CEE Radio!
-    -- Works WITHOUT needing any coordinates or code from the other side.
+    -- 1) Poll CEE Radio states() so telemetry & signal freshness stay alive even when cannon hovers still!
+    if radioKind == "CEE_RADIO" and radioDev.states then
+      local okSt, list = pcall(radioDev.states)
+      if okSt and type(list) == "table" then
+        for _, entry in ipairs(list) do
+          if type(entry) == "table" and entry.key == "tel" and type(entry.value) == "table" then
+            local t = tonumber(entry.tick) or 0
+            if t ~= lastStateTick then
+              lastStateTick = t
+              tel = entry.value
+              lastTelAt = now
+              if tonumber(entry.distance) and tonumber(entry.distance) > 0 then
+                lastDist = tonumber(entry.distance)
+              end
+              if tonumber(entry.margin) then
+                lastMargin = tonumber(entry.margin)
+              end
+            end
+          end
+        end
+      end
+    end
+
+    -- 2) Read absolute RF bearing (worldYaw, worldPitch) directly from CEE Radio!
     if radioKind == "CEE_RADIO" and radioDev.getLastBearing then
       local ok, by, bp, _, bd, bm = pcall(radioDev.getLastBearing)
       if ok and tonumber(by) and tonumber(bp) then
-        local newY, newP = tonumber(by), tonumber(bp)
-        local changed = (dish.lastBrgY == nil)
-          or (math.abs(newY - dish.lastBrgY) > 0.005)
-          or (math.abs(newP - dish.lastBrgP) > 0.005)
-          or ((now - lastTelAt) < 2.0)
-        if changed then
-          dish.lastBrgY = newY
-          dish.lastBrgP = newP
-          dish.lastAimAt = now
-          if tonumber(bd) and tonumber(bd) > 0 then lastDist = tonumber(bd) end
-          if tonumber(bm) then lastMargin = tonumber(bm) end
-        end
+        dish.lastBrgY = tonumber(by)
+        dish.lastBrgP = tonumber(bp)
+        dish.lastAimAt = now
+        if tonumber(bd) and tonumber(bd) > 0 then lastDist = tonumber(bd) end
+        if tonumber(bm) then lastMargin = tonumber(bm) end
       end
       if logTick % 15 == 1 then
         logLine(string.format("TRACK: brgY=%s brgP=%s dist=%s m=%s | scan=%s | cmdY=%.1f cmdP=%.1f",
@@ -607,11 +627,8 @@ local function dishTrackLoop()
     end
 
     if dish.autoTrack and (yawDev or pitchDev) then
-      local sigAge = now - math.max(lastTelAt, dish.lastAimAt)
-
-      if dish.lastBrgY and dish.lastBrgP and sigAge < SCAN_AFTER_SEC then
-        -- === DIRECT ABSOLUTE LOCKED TRACKING ===
-        dish.scanning = false
+      if dish.lastBrgY and dish.lastBrgP and not dish.scanning then
+        -- === DIRECT ABSOLUTE LOCKED TRACKING (never spins away while locked!) ===
         local goalYaw   = (dish.yawOffset   + dish.yawSign   * dish.lastBrgY) % 360.0
         local goalPitch = clamp(dish.pitchOffset + dish.pitchSign * dish.lastBrgP, PITCH_MIN_DEG, PITCH_MAX_DEG)
 
@@ -635,10 +652,10 @@ local function dishTrackLoop()
           pcall(pitchDev.setTargetSpeed, rpm)
         end
 
-      else
-        -- === AUTO-SCAN SWEEP (re-acquiring lost signal!) ===
+      elseif not dish.lastBrgY or dish.scanning then
+        -- === AUTO-SCAN SWEEP (only when no signal yet or manual 'scan') ===
         dish.scanning = true
-        if (now - lastScanStepAt) >= 0.90 then
+        if (now - lastScanStepAt) >= 1.20 then
           lastScanStepAt = now
           dish.scanYaw = (dish.scanYaw + 35.0) % 360.0
           if dish.scanYaw < 35.0 then
@@ -650,6 +667,9 @@ local function dishTrackLoop()
           if yawDev and yawKind == "SPEED" then pcall(yawDev.setTargetSpeed, 16) end
           if pitchDev and pitchKind == "SPEED" then pcall(pitchDev.setTargetSpeed, 0) end
           sendCmd({ cmd = "ping" })
+        end
+        if dish.lastBrgY and (now - lastTelAt) < 2.0 then
+          dish.scanning = false
         end
       end
     else
