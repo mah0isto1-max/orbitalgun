@@ -1,14 +1,10 @@
 -- ============================================================================
--- orbital.lua (v2.0) — Orbital Cannon Hover & TVC Flight Controller
--- Fixed from v1.0 orbital.log:
---   1. Replaced iterative solver (which splayed T1/T2 outward +-22 deg in X
---      and starved Z-gimbal!) with exact closed-form 2-thruster TVC allocation:
---      ZERO wasted X-splay, 100% gimbal budget available for Pitch & Yaw!
---   2. Scaled attitude PID to actual inertia tensor (Ixx=298, Iyy=83, Izz=284)
---      at 5 Hz (dt=0.20s): KP_TILT=220, KD_TILT=380, KP_YAW=70, KD_YAW=105,
---      MAX_TORQUE_TILT=240, MAX_TORQUE_YAW=120.
---   3. Added fuel tank telemetry (left/right platinum_fluid_vessel) and
---      clamped setVector return logging.
+-- orbital.lua (v3.0) — 10 Hz Full 6-DOF Orbital Cannon Hover Controller
+-- Designed for:
+--   - 2 (or more) Main Liquid Thrusters (heavy vertical lift + roll)
+--   - Full Multi-Nozzle RCS Thrusters (instant pitch, roll, yaw, X/Z hold)
+--   - Keeps cannon barrel DEAD VERTICAL (0.0 deg tilt) using direct RCS!
+--   - Full diagnostic & telemetry logging to orbital.log
 --
 -- Usage:
 --   orbital        -> hover at world Y = 60.0
@@ -24,39 +20,39 @@
 --   X / Ctrl+T        : immediate emergency stop (thrusters.release)
 -- ============================================================================
 
-local VERSION          = "2.0"
+local VERSION          = "3.0"
 local DEFAULT_TARGET_Y = 60.0
-local MAX_CLIMB_VEL    = 2.5   -- m/s max ascent speed
-local MAX_DESCENT_VEL  = 2.0   -- m/s max descent speed
+local MAX_CLIMB_VEL    = 3.0   -- m/s max ascent speed
+local MAX_DESCENT_VEL  = 2.2   -- m/s max descent speed
 local LAND_SPEED       = 0.65  -- m/s landing speed
-local MAX_GIMBAL_DEG   = 22.0  -- gimbal cone limit (deg)
-local MIN_THRUST_EACH  = 80.0  -- min vertical thrust per thruster (pN) to keep TVC authority
-local MAX_LOG_TICKS    = 600   -- ~2 min at 5 Hz
-local ABORT_TILT_DEG   = 80.0  -- emergency cutoff if flipped
+local MAX_LOG_TICKS    = 600   -- ~60s at 10 Hz
+local ABORT_TILT_DEG   = 75.0  -- emergency cutoff if flipped
 local RECOVER_TILT_DEG = 25.0  -- focus 100% on uprighting above this tilt
 
--- Attitude PID (tuned for Ixx=298, Izz=284, Iyy=83 at dt=0.20s, zeta~0.75)
-local KP_TILT         = 220.0
-local KD_TILT         = 380.0
-local KP_YAW          = 70.0
-local KD_YAW          = 105.0
-local MAX_TORQUE_TILT = 240.0
-local MAX_TORQUE_YAW  = 120.0
+-- Attitude PID (critically damped for Ixx/Izz~300, Iyy~100 at 10 Hz)
+local KP_TILT         = 420.0
+local KD_TILT         = 520.0
+local KP_YAW          = 140.0
+local KD_YAW          = 175.0
+local MAX_TORQUE_TILT = 400.0
+local MAX_TORQUE_YAW  = 220.0
 
 -- Altitude PID
-local KP_ALT = 1.0
+local KP_ALT = 1.2
 local KD_ALT = 2.4
-local KI_ALT = 0.25
+local KI_ALT = 0.30
 
--- Horizontal Position Hold PID (via gentle attitude tilt)
-local KP_POS     = 0.25
-local KD_VEL     = 1.40
-local MAX_TILT_A = 1.10  -- max lateral accel via tilt (~5.7 deg at g=11)
+-- Horizontal Position Hold PID
+local KP_POS_DIRECT = 0.85  -- direct RCS axes: crisp & instant!
+local KD_VEL_DIRECT = 2.20
+local MAX_DIRECT_A  = 2.50  -- m/s^2 direct RCS lateral accel
+local KP_POS_TILT   = 0.35  -- fallback tilt axis (only if no RCS on that axis)
+local KD_VEL_TILT   = 1.60
+local MAX_TILT_A    = 1.20
 
 -- ---------- CLI Arguments ----------
 local args = { ... }
-local cliTargetY = nil
-local cliRelY = nil
+local cliTargetY, cliRelY = nil, nil
 if args[1] then
   local s = tostring(args[1])
   if s:sub(1, 1) == "+" or s:sub(1, 1) == "-" then
@@ -153,46 +149,32 @@ end
 
 pcall(thrusters.release)
 
--- Inspect CEE
+-- Power & Fuel helpers
 local function readPowerStatus()
-  local info = { v = nil, pin2V = nil, analog2 = nil }
+  local info = { v = nil }
   if not cee then return info end
   local okV, volts = pcall(cee.getPowerVoltage)
   if okV then info.v = tonumber(volts) end
-  local okS2, s2v = pcall(cee.getSignalVoltage, 2)
-  if okS2 then info.pin2V = tonumber(s2v) end
-  local okA2, a2 = pcall(cee.getAnalogInput, 2)
-  if okA2 then info.analog2 = tonumber(a2) end
   return info
 end
 
-if cee then
-  local pwr = readPowerStatus()
-  logLine(string.format("CEE: V=%.2f pin2V=%s analog2=%s",
-    pwr.v or -1, tostring(pwr.pin2V), tostring(pwr.analog2)))
-end
-
--- Inspect fuel tanks on left/right
 local tankL = peripheral.wrap("left")
 local tankR = peripheral.wrap("right")
-local function readTankPct(tank)
+local function readTankMb(tank)
   if not tank or not tank.tanks then return nil end
   local ok, ts = pcall(tank.tanks)
   if ok and type(ts) == "table" and ts[1] then
-    local amt = tonumber(ts[1].amount) or 0
-    local cap = tonumber(ts[1].capacity) or 0
-    if cap > 0 then return (amt / cap) * 100.0, amt, cap end
-    return nil, amt, cap
+    return tonumber(ts[1].amount) or 0
   end
   return nil
 end
 
 do
-  local pL, aL, cL = readTankPct(tankL)
-  local pR, aR, cR = readTankPct(tankR)
-  logLine(string.format("FUEL0: L=%s (%s/%s) R=%s (%s/%s)",
-    pL and string.format("%.1f%%", pL) or "-", tostring(aL), tostring(cL),
-    pR and string.format("%.1f%%", pR) or "-", tostring(aR), tostring(cR)))
+  local pwr = readPowerStatus()
+  local aL = readTankMb(tankL)
+  local aR = readTankMb(tankR)
+  logLine(string.format("CEE V=%.2f | FUEL0 L=%s mB R=%s mB",
+    pwr.v or -1, tostring(aL), tostring(aR)))
 end
 
 -- ---------- Ship & Thrusters Dump ----------
@@ -221,144 +203,106 @@ if #rawList == 0 then
 end
 
 logLine("=== THRUSTERS (" .. #rawList .. ") ===")
-local vecThrusters = {}
+local nozzles = {}
+local W_FORCE  = 1.0
+local W_TORQUE = 18.0
 local maxSingleThrust = 0
+local capPX, capNX, capPY, capNY, capPZ, capNZ = 0, 0, 0, 0, 0, 0
+
 for i, t in ipairs(rawList) do
   local mt = tonumber(t.maxThrust) or 0
   if mt > maxSingleThrust then maxSingleThrust = mt end
   local pos = t.position or { x = 0, y = 0, z = 0 }
-  local dir = normalize(t.direction or { x = 0, y = 1, z = 0 })
-  local trq = t.torque or cross(pos, dir)
-  logLine(string.format("#%02d id=%s type=%s vec=%s maxT=%.2f obs=%s pos=%s dir=%s trq=%s",
-    i, tostring(t.id), tostring(t.type), tostring(t.vector), mt,
-    tostring(t.obstruction), fmtVec(pos), fmtVec(dir), fmtVec(trq)))
-  if t.vector == true then
-    vecThrusters[#vecThrusters + 1] = {
-      id   = t.id,
-      maxT = mt,
-      pos  = pos,
-    }
-  end
+  local d   = t.direction or { x = 0, y = 0, z = 0 }
+  local qtr = t.torque    or cross(pos, d)
+  local a1, a2, a3 = d.x or 0, d.y or 0, d.z or 0
+  local a4, a5, a6 = qtr.x or 0, qtr.y or 0, qtr.z or 0
+
+  if a1 >  0.5 then capPX = capPX + mt end
+  if a1 < -0.5 then capNX = capNX + mt end
+  if a2 >  0.5 then capPY = capPY + mt end
+  if a2 < -0.5 then capNY = capNY + mt end
+  if a3 >  0.5 then capPZ = capPZ + mt end
+  if a3 < -0.5 then capNZ = capNZ + mt end
+
+  -- Slightly higher regularization on RCS so main liquid thrusters carry steady lift
+  local isRcs = (tostring(t.type):find("rcs") ~= nil) or (t.nozzle ~= nil)
+  local reg = isRcs and 0.015 or 1e-4
+
+  local denom = W_FORCE * (a1*a1 + a2*a2 + a3*a3)
+              + W_TORQUE * (a4*a4 + a5*a5 + a6*a6)
+              + reg
+
+  nozzles[#nozzles + 1] = {
+    id    = t.id,
+    isRcs = isRcs,
+    maxT  = mt,
+    a1 = a1, a2 = a2, a3 = a3,
+    a4 = a4, a5 = a5, a6 = a6,
+    reg  = reg,
+    invD = 1.0 / denom,
+    u    = 0.0,
+  }
+
+  logLine(string.format("#%02d id=%s type=%s noz=%s maxT=%.1f obs=%s pos=%s dir=%s trq=%s",
+    i, tostring(t.id), tostring(t.type), tostring(t.nozzle), mt,
+    tostring(t.obstruction), fmtVec(pos), fmtVec(d), fmtVec(qtr)))
 end
 
-if #vecThrusters ~= 2 then
-  logLine("FATAL: Expected 2 vector thrusters, found " .. #vecThrusters)
-  flushLog()
-  if logFile then logFile.close() end
-  error("Expected 2 vector thrusters, found " .. #vecThrusters)
-end
-
--- Sort the 2 thrusters along their separation axis (X or Z)
-local dxSep = math.abs(vecThrusters[2].pos.x - vecThrusters[1].pos.x)
-local dzSep = math.abs(vecThrusters[2].pos.z - vecThrusters[1].pos.z)
-local sepAxis = (dxSep >= dzSep) and "X" or "Z"
-if sepAxis == "X" then
-  if vecThrusters[1].pos.x > vecThrusters[2].pos.x then
-    vecThrusters[1], vecThrusters[2] = vecThrusters[2], vecThrusters[1]
-  end
-else
-  if vecThrusters[1].pos.z > vecThrusters[2].pos.z then
-    vecThrusters[1], vecThrusters[2] = vecThrusters[2], vecThrusters[1]
-  end
-end
-
-local T1, T2 = vecThrusters[1], vecThrusters[2]
 local massScale = (rawMass0 > 500 and maxSingleThrust > 0 and maxSingleThrust < 5000) and 0.001 or 1.0
 local mass0 = rawMass0 * massScale
 local gMag0 = math.max(1.0, math.abs(grav0.y or 11.0))
+local hasDirectX = (capPX >= 80.0 and capNX >= 80.0)
+local hasDirectZ = (capPZ >= 80.0 and capNZ >= 80.0)
 
-logLine(string.format("CONFIG: sepAxis=%s | T1.pos=%s T2.pos=%s | mass=%.2f weight=%.1f pN",
-  sepAxis, fmtVec(T1.pos), fmtVec(T2.pos), mass0, mass0 * gMag0))
+logLine(string.format("CAPS: +X=%.0f -X=%.0f | +Y=%.0f -Y=%.0f | +Z=%.0f -Z=%.0f | directX=%s directZ=%s",
+  capPX, capNX, capPY, capNY, capPZ, capNZ, tostring(hasDirectX), tostring(hasDirectZ)))
+logLine(string.format("SUMMARY: mass=%.2f weight=%.1f pN | TWR=%.2f | nozzles=%d",
+  mass0, mass0 * gMag0, (mass0 * gMag0 > 0) and (capPY / (mass0 * gMag0)) or 0, #nozzles))
 
-local TAN_GIMBAL = math.tan(math.rad(MAX_GIMBAL_DEG))
+-- ---------- Fast Convex Projected Coordinate Descent 6-DOF Solver ----------
+local function solveNozzles(fx, fy, fz, tx, ty, tz)
+  local r1, r2, r3 = -fx, -fy, -fz
+  local r4, r5, r6 = -tx, -ty, -tz
 
--- ---------- Exact Closed-Form 2-Thruster TVC Allocation ----------
--- Zero wasted inward/outward splay!
--- For thrusters separated along X (x1 < x2, yAvg < 0):
---   Fy1 + Fy2 = fLocY
---   x1*Fy1 + x2*Fy2 = tz            (roll via differential thrust)
---   yAvg*(Fz1 + Fz2) - zAvg*fLocY = tx   (pitch via symmetric Z gimbal)
---   -(x1*Fz1 + x2*Fz2) = ty         (yaw via antisymmetric Z gimbal)
---   Fx1 = Fx2 = 0                   (ZERO splay!)
-local function solveTwoTVC(fLocY, tx, ty, tz)
-  local yAvg = 0.5 * (T1.pos.y + T2.pos.y)
-  if math.abs(yAvg) < 0.05 then yAvg = (yAvg >= 0) and 0.05 or -0.05 end
-
-  local fx1, fy1, fz1 = 0, 0, 0
-  local fx2, fy2, fz2 = 0, 0, 0
-
-  if sepAxis == "X" then
-    local x1, x2 = T1.pos.x, T2.pos.x
-    local dx = x2 - x1
-    local zAvg = 0.5 * (T1.pos.z + T2.pos.z)
-
-    -- 1) Vertical lift + Roll (tz)
-    fy2 = (tz - x1 * fLocY) / dx
-    fy1 = fLocY - fy2
-    fy1 = clamp(fy1, MIN_THRUST_EACH, T1.maxT)
-    fy2 = clamp(fy2, MIN_THRUST_EACH, T2.maxT)
-
-    -- 2) Pitch (tx) + Yaw (ty) via Z gimbal
-    local fySum = fy1 + fy2
-    local fzSum = (tx + zAvg * fySum) / yAvg
-    -- tau_y = -(x1*fz1 + x2*fz2); with fz1 + fz2 = fzSum:
-    -- fz2 = (-ty - x1*fzSum) / (x2 - x1)
-    fz2 = (-ty - x1 * fzSum) / dx
-    fz1 = fzSum - fz2
-  else
-    -- Thrusters separated along Z (z1 < z2)
-    local z1, z2 = T1.pos.z, T2.pos.z
-    local dz = z2 - z1
-    local xAvg = 0.5 * (T1.pos.x + T2.pos.x)
-
-    -- 1) Vertical lift + Pitch (tx = -(z1*fy1 + z2*fy2))
-    fy2 = (-tx - z1 * fLocY) / dz
-    fy1 = fLocY - fy2
-    fy1 = clamp(fy1, MIN_THRUST_EACH, T1.maxT)
-    fy2 = clamp(fy2, MIN_THRUST_EACH, T2.maxT)
-
-    -- 2) Roll (tz = -yAvg*(fx1 + fx2) + xAvg*fySum) + Yaw (ty = z1*fx1 + z2*fx2)
-    local fySum = fy1 + fy2
-    local fxSum = (xAvg * fySum - tz) / yAvg
-    fx2 = (ty - z1 * fxSum) / dz
-    fx1 = fxSum - fx2
+  for i = 1, #nozzles do
+    local n = nozzles[i]
+    local u = n.u
+    if u > 0 then
+      r1 = r1 + n.a1 * u; r2 = r2 + n.a2 * u; r3 = r3 + n.a3 * u
+      r4 = r4 + n.a4 * u; r5 = r5 + n.a5 * u; r6 = r6 + n.a6 * u
+    end
   end
 
-  local function finalize(thr, fx, fy, fz)
-    local maxLat = fy * TAN_GIMBAL
-    local lat = math.sqrt(fx * fx + fz * fz)
-    if lat > maxLat and lat > 1e-9 then
-      local s = maxLat / lat
-      fx = fx * s
-      fz = fz * s
+  for _ = 1, 20 do
+    for i = 1, #nozzles do
+      local n = nozzles[i]
+      if n.maxT > 0 then
+        local grad = W_FORCE * (n.a1*r1 + n.a2*r2 + n.a3*r3)
+                   + W_TORQUE * (n.a4*r4 + n.a5*r5 + n.a6*r6)
+                   + n.reg * n.u
+        local uNew = n.u - grad * n.invD
+        if uNew < 0 then uNew = 0 elseif uNew > n.maxT then uNew = n.maxT end
+        local du = uNew - n.u
+        if du ~= 0 then
+          n.u = uNew
+          r1 = r1 + n.a1 * du; r2 = r2 + n.a2 * du; r3 = r3 + n.a3 * du
+          r4 = r4 + n.a4 * du; r5 = r5 + n.a5 * du; r6 = r6 + n.a6 * du
+        end
+      end
     end
-    local mag = math.sqrt(fx * fx + fy * fy + fz * fz)
-    if mag > thr.maxT and mag > 1e-9 then
-      local s = thr.maxT / mag
-      fx = fx * s
-      fy = fy * s
-      fz = fz * s
-      mag = thr.maxT
-    end
-    local dir = (mag > 1e-3) and { x = fx / mag, y = fy / mag, z = fz / mag } or { x = 0, y = 1, z = 0 }
-    return mag, dir, { x = fx, y = fy, z = fz }
   end
 
-  local mag1, dir1, F1 = finalize(T1, fx1, fy1, fz1)
-  local mag2, dir2, F2 = finalize(T2, fx2, fy2, fz2)
-
-  -- Achieved torque & force residuals for logging
-  local tau1 = cross(T1.pos, F1)
-  local tau2 = cross(T2.pos, F2)
-  local achTx = tau1.x + tau2.x
-  local achTy = tau1.y + tau2.y
-  local achTz = tau1.z + tau2.z
-  local terr = math.sqrt((achTx - tx)^2 + (achTy - ty)^2 + (achTz - tz)^2)
-  local ferr = math.abs((F1.y + F2.y) - fLocY)
-
-  local thrustsMap = { [T1.id] = mag1, [T2.id] = mag2 }
-  local vectorsMap = { [T1.id] = dir1, [T2.id] = dir2 }
-  return thrustsMap, vectorsMap, ferr, terr
+  local out = {}
+  local mainSum, rcsSum = 0, 0
+  for i = 1, #nozzles do
+    local n = nozzles[i]
+    out[n.id] = n.u
+    if n.isRcs then rcsSum = rcsSum + n.u else mainSum = mainSum + n.u end
+  end
+  local ferr = math.sqrt(r1*r1 + r2*r2 + r3*r3)
+  local terr = math.sqrt(r4*r4 + r5*r5 + r6*r6)
+  return out, ferr, terr, mainSum, rcsSum
 end
 
 -- ---------- Flight State ----------
@@ -382,17 +326,17 @@ local state = {
   tiltDeg   = 0.0,
   lastErr   = "OK",
   pwr       = readPowerStatus(),
-  fuelL     = readTankPct(tankL),
-  fuelR     = readTankPct(tankR),
+  fuelL     = readTankMb(tankL),
+  fuelR     = readTankMb(tankR),
   landStill = 0,
 }
 
 logLine(string.format("=== FLIGHT START | target=(%.2f, %.2f, %.2f) | yaw0=%.1f deg ===",
   state.targetX, state.targetY, state.targetZ, math.deg(state.targetYaw)))
-logLine("tick dt mode | posX posY posZ | errX errY errZ | vx vy vz | tilt yaw | wx wy wz | fLocY tLoc(x,y,z) | ferr terr | cmds")
+logLine("tick dt mode | posX posY posZ | errX errY errZ | vx vy vz | tilt yaw | wx wy wz | fLoc(x,y,z) tLoc(x,y,z) | ferr terr | main rcs")
 flushLog()
 
--- ---------- Main Flight Loop ----------
+-- ---------- Main Control Loop (10 Hz) ----------
 local function flightLoop()
   local tick = 0
   local prevPos = p0
@@ -410,7 +354,7 @@ local function flightLoop()
       now = os.clock()
       rawDt = now - prevClock
     end
-    local dt = clamp(rawDt, 0.04, 0.5)
+    local dt = clamp(rawDt, 0.04, 0.4)
     prevClock = now
 
     local pos       = st.position
@@ -426,13 +370,12 @@ local function flightLoop()
       local rawVx = (pos.x - prevPos.x) / dt
       local rawVy = (pos.y - prevPos.y) / dt
       local rawVz = (pos.z - prevPos.z) / dt
-      vx = vx * 0.25 + rawVx * 0.75
-      vy = vy * 0.25 + rawVy * 0.75
-      vz = vz * 0.25 + rawVz * 0.75
+      vx = vx * 0.2 + rawVx * 0.8
+      vy = vy * 0.2 + rawVy * 0.8
+      vz = vz * 0.2 + rawVz * 0.8
     end
     prevPos = pos
 
-    -- Angular velocity in world frame (rad/s)
     local wx = math.rad(angVelDeg.x or 0)
     local wy = math.rad(angVelDeg.y or 0)
     local wz = math.rad(angVelDeg.z or 0)
@@ -458,7 +401,7 @@ local function flightLoop()
       ay = clamp((-LAND_SPEED - vy) * KD_ALT, -3.0, 3.0)
       if math.abs(vy) < 0.08 and tick > 20 then
         state.landStill = state.landStill + 1
-        if state.landStill >= 8 then
+        if state.landStill >= 10 then
           state.lastErr = "LANDED"
           state.running = false
           break
@@ -468,27 +411,53 @@ local function flightLoop()
       end
     else
       if math.abs(errY) < 6.0 then
-        state.altInt = clamp(state.altInt + errY * dt, -3.0, 3.0)
+        state.altInt = clamp(state.altInt + errY * dt, -3.5, 3.5)
       end
       local desiredVy = clamp(errY * KP_ALT, -MAX_DESCENT_VEL, MAX_CLIMB_VEL)
-      ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -3.5, 4.5)
+      ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -4.0, 5.0)
     end
 
-    -- Horizontal position hold -> desiredUp vector
-    local desiredUp
-    if state.tiltDeg > RECOVER_TILT_DEG then
-      desiredUp = { x = 0, y = 1, z = 0 }
-    else
-      local ax = clamp(errX * KP_POS - vx * KD_VEL, -MAX_TILT_A, MAX_TILT_A)
-      local az = clamp(errZ * KP_POS - vz * KD_VEL, -MAX_TILT_A, MAX_TILT_A)
-      desiredUp = normalize({ x = ax, y = gMag, z = az })
+    -- Project horizontal error & velocity onto ship-local horizontal X and Z
+    local xAxisW = quatRotate(q, { x = 1, y = 0, z = 0 })
+    local xHoriz = normalize({ x = xAxisW.x, y = 0, z = xAxisW.z })
+    local zAxisW = quatRotate(q, { x = 0, y = 0, z = 1 })
+    local zHoriz = normalize({ x = zAxisW.x, y = 0, z = zAxisW.z })
+
+    local errLocX = errX * xHoriz.x + errZ * xHoriz.z
+    local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
+    local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
+    local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
+
+    local fLocX, fLocZ = 0.0, 0.0
+    local tiltAx, tiltAz = 0.0, 0.0
+
+    if state.tiltDeg <= RECOVER_TILT_DEG then
+      if hasDirectX then
+        local aLocX = clamp(errLocX * KP_POS_DIRECT - velLocX * KD_VEL_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
+        fLocX = mass * aLocX
+      else
+        local aLocX = clamp(errLocX * KP_POS_TILT - velLocX * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
+        tiltAx = tiltAx + xHoriz.x * aLocX
+        tiltAz = tiltAz + xHoriz.z * aLocX
+      end
+
+      if hasDirectZ then
+        local aLocZ = clamp(errLocZ * KP_POS_DIRECT - velLocZ * KD_VEL_DIRECT, -MAX_DIRECT_A, MAX_DIRECT_A)
+        fLocZ = mass * aLocZ
+      else
+        local aLocZ = clamp(errLocZ * KP_POS_TILT - velLocZ * KD_VEL_TILT, -MAX_TILT_A, MAX_TILT_A)
+        tiltAx = tiltAx + zHoriz.x * aLocZ
+        tiltAz = tiltAz + zHoriz.z * aLocZ
+      end
     end
 
-    local fLocY = math.max(MIN_THRUST_EACH * 2.0, mass * (gMag + ay) / math.max(0.60, upWorld.y))
+    -- When both X & Z have direct RCS, desiredUp is (0, 1, 0) -> DEAD VERTICAL cannon!
+    local desiredUp = normalize({ x = tiltAx, y = gMag, z = tiltAz })
+    local fLocY = mass * (gMag + ay) / math.max(0.55, upWorld.y)
 
     -- Attitude & Yaw PD in world frame -> rotate to local frame
     local tiltErr  = cross(upWorld, desiredUp)
-    local fwdWorld = (st.computerAxes and st.computerAxes.right) or quatRotate(q, { x = 1, y = 0, z = 0 })
+    local fwdWorld = (st.computerAxes and st.computerAxes.right) or xAxisW
     local curYaw   = getYaw(fwdWorld)
     state.curYaw   = curYaw
     local yawErr   = wrapAngle(state.targetYaw - curYaw)
@@ -500,58 +469,45 @@ local function flightLoop()
     }
     local tLoc = quatRotateInv(q, torqueW)
 
-    local thrustsMap, vectorsMap, ferr, terr = solveTwoTVC(fLocY, tLoc.x, tLoc.y, tLoc.z)
-
-    -- Apply gimbal vectors & thrust
-    local anyErr = nil
-    local v1, v2 = vectorsMap[T1.id], vectorsMap[T2.id]
-    local okV1, act1 = pcall(thrusters.setVector, T1.id, v1, "local")
-    local okV2, act2 = pcall(thrusters.setVector, T2.id, v2, "local")
-    if not okV1 then anyErr = "v1:" .. tostring(act1) end
-    if not okV2 then anyErr = "v2:" .. tostring(act2) end
+    local thrustsMap, ferr, terr, mainSum, rcsSum = solveNozzles(fLocX, fLocY, fLocZ, tLoc.x, tLoc.y, tLoc.z)
 
     local okT, errT = pcall(thrusters.setAll, thrustsMap)
-    if not okT then anyErr = "thr:" .. tostring(errT) end
-    state.lastErr = anyErr or "OK"
+    state.lastErr = okT and "OK" or tostring(errT)
 
-    if tick % 20 == 0 then
+    if tick % 25 == 0 then
       state.pwr = readPowerStatus()
-      state.fuelL = readTankPct(tankL)
-      state.fuelR = readTankPct(tankR)
+      state.fuelL = readTankMb(tankL)
+      state.fuelR = readTankMb(tankR)
     end
 
     if tick <= MAX_LOG_TICKS then
-      local a1s = (okV1 and type(act1) == "table") and string.format("(%.2f,%.2f,%.2f)", act1.x or 0, act1.y or 0, act1.z or 0) or "-"
-      local a2s = (okV2 and type(act2) == "table") and string.format("(%.2f,%.2f,%.2f)", act2.x or 0, act2.y or 0, act2.z or 0) or "-"
       logLine(string.format(
-        "%04d %.2f %-5s | %.2f %.2f %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f %.0f | %+.2f %+.2f %+.2f | %.1f (%+.1f,%+.1f,%+.1f) | %.1f %.1f | T1=%.1f%s T2=%.1f%s%s",
+        "%04d %.2f %-5s | %.2f %.2f %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f %.0f | %+.2f %+.2f %+.2f | (%+.0f,%.0f,%+.0f) (%+.1f,%+.1f,%+.1f) | %.1f %.1f | %.0f %.0f",
         tick, dt, state.mode,
         pos.x, pos.y, pos.z,
         errX, errY, errZ,
         vx, vy, vz,
         state.tiltDeg, math.deg(curYaw),
         wx, wy, wz,
-        fLocY, tLoc.x, tLoc.y, tLoc.z,
-        ferr, terr,
-        thrustsMap[T1.id], a1s,
-        thrustsMap[T2.id], a2s,
-        anyErr and (" ERR=" .. anyErr) or ""
+        fLocX, fLocY, fLocZ,
+        tLoc.x, tLoc.y, tLoc.z,
+        ferr, terr, mainSum, rcsSum
       ))
-      if tick % 10 == 0 then flushLog() end
+      if tick % 15 == 0 then flushLog() end
     end
 
-    if tick % 5 == 0 then
+    if tick % 8 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== ORBITAL CANNON v" .. VERSION .. " ===")
+      print("=== ORBITAL CANNON v" .. VERSION .. " (6-DOF) ===")
       print(string.format("Mode: %-5s | dt: %.2fs | Tilt: %.1f deg", state.mode, dt, state.tiltDeg))
       print(string.format("Y: %.2f / %.1f (Vy %+.2f)", pos.y, state.targetY, vy))
-      print(string.format("Err X:%+.2f  Z:%+.2f | Yaw:%.0f", errX, errZ, math.deg(curYaw)))
-      print(string.format("T1:%.0f T2:%.0f pN | %s", thrustsMap[T1.id], thrustsMap[T2.id], state.lastErr))
+      print(string.format("Err X:%+.2f Z:%+.2f | Yaw:%.0f", errX, errZ, math.deg(curYaw)))
+      print(string.format("Main:%.0f RCS:%.0f pN | %s", mainSum, rcsSum, state.lastErr))
       print(string.format("V:%s | Fuel L:%s R:%s",
         state.pwr.v and string.format("%.0fV", state.pwr.v) or "-",
-        state.fuelL and string.format("%.0f%%", state.fuelL) or "-",
-        state.fuelR and string.format("%.0f%%", state.fuelR) or "-"))
+        state.fuelL and string.format("%.0fk", state.fuelL / 1000) or "-",
+        state.fuelR and string.format("%.0fk", state.fuelR / 1000) or "-"))
       print("[Spc/Shf]+-1m [PgU/D]+-5m [Q/E]Yaw [L]Land [X]Off")
     end
   end
