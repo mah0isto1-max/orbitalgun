@@ -10,7 +10,10 @@
 --      - Locks onto a single Red Wool pad cluster (no jumping between pads).
 -- ============================================================================
 
-local VERSION           = "4.5"
+local VERSION           = "4.6"
+local FIRE_PIN          = 1     -- Signal 1: Create Radar Fire Controller
+local BATT_PIN          = 2     -- Signal 2: Battery voltage probe (cee.getSignalVoltage)
+local FIRE_PULSE_SEC    = 0.60  -- seconds to hold fireOn() per shot
 local SENSOR_PINS       = { 3, 4 } -- Signal 3 & Signal 4: Lidars / Radar
 local LAND_BLOCK_ID     = "minecraft:red_wool"
 local LIDAR_BOTTOM_OFF  = 0.70  -- m from Lidars to ground when resting on ground (calibrated from log: pos0.y=5.98, pos.y-agl=5.28)
@@ -168,15 +171,58 @@ if not ship.isOnShip() then
   error("Cannon is not assembled as a ship!")
 end
 
+setFireState(false)
 pcall(thrusters.release)
 
 local function readPowerStatus()
-  local info = { v = nil }
+  local info = { v = nil, batV = nil, batRMS = nil }
   if not cee then return info end
   local okV, volts = pcall(cee.getPowerVoltage)
   if okV then info.v = tonumber(volts) end
+  if cee.getSignalVoltage then
+    local okB, bv = pcall(cee.getSignalVoltage, BATT_PIN)
+    if okB and tonumber(bv) then info.batV = tonumber(bv) end
+  end
+  if cee.getSignalRMS then
+    local okR, br = pcall(cee.getSignalRMS, BATT_PIN)
+    if okR and tonumber(br) then info.batRMS = tonumber(br) end
+  end
   return info
 end
+
+-- Inspect Signal 1 Fire Controller (with fallback to "back")
+local fireDev = nil
+if cee then
+  local okHP, hasP = pcall(cee.hasPeripheral, FIRE_PIN)
+  local okPT, pType = pcall(cee.getPeripheralType, FIRE_PIN)
+  logLine(string.format("PIN %d FIRE: hasPeriph=%s type=%s",
+    FIRE_PIN, tostring(okHP and hasP), tostring(okPT and pType)))
+  if okHP and hasP then
+    local okG, dev = pcall(cee.getPeripheral, FIRE_PIN)
+    if okG and type(dev) == "table" and (dev.fireOn or dev.setPowered) then
+      fireDev = dev
+    end
+  end
+end
+if not fireDev then
+  local backDev = peripheral.wrap("back")
+  if backDev and (backDev.fireOn or backDev.setPowered) then
+    fireDev = backDev
+    logLine("PIN 1 FIRE: wrapped via 'back' side")
+  end
+end
+local function setFireState(on)
+  if not fireDev then return false end
+  if on then
+    if fireDev.fireOn then return pcall(fireDev.fireOn)
+    elseif fireDev.setPowered then return pcall(fireDev.setPowered, true) end
+  else
+    if fireDev.fireOff then return pcall(fireDev.fireOff)
+    elseif fireDev.setPowered then return pcall(fireDev.setPowered, false) end
+  end
+  return false
+end
+setFireState(false)
 
 local tankL = peripheral.wrap("left")
 local tankR = peripheral.wrap("right")
@@ -243,8 +289,11 @@ do
   local pwr = readPowerStatus()
   local aL = readTankMb(tankL)
   local aR = readTankMb(tankR)
-  logLine(string.format("CEE V=%.2f | FUEL0 L=%s mB R=%s mB | SENSORS=%d (downLidars=%d)",
-    pwr.v or -1, tostring(aL), tostring(aR), #sensors, #downLidars))
+  logLine(string.format("CEE Pwr=%.2fV | Bat(P%d)=%sV (RMS=%sV) | FUEL0 L=%s mB R=%s mB | FIRE=%s | SENSORS=%d (downLidars=%d)",
+    pwr.v or -1, BATT_PIN,
+    pwr.batV and string.format("%.2f", pwr.batV) or "nil",
+    pwr.batRMS and string.format("%.2f", pwr.batRMS) or "nil",
+    tostring(aL), tostring(aR), fireDev and "READY" or "NONE", #sensors, #downLidars))
 end
 
 -- ---------- Ship & Thrusters Dump ----------
@@ -427,6 +476,10 @@ local state = {
   touchTicks   = 0,
   stillTicks   = 0,
   lastLandY    = nil,
+  -- Cannon firing state (Signal 1 Fire Controller)
+  firing       = false,
+  fireUntil    = 0.0,
+  shotsFired   = 0,
 }
 
 logLine(string.format("=== FLIGHT START | target=(%.2f, %.2f, %.2f) | follow=%s | yaw0=%.1f deg ===",
@@ -968,8 +1021,18 @@ local function flightLoop()
     local okT, errT = pcall(thrusters.setAll, thrustsMap)
     state.lastErr = okT and "OK" or tostring(errT)
 
-    if tick % 50 == 0 then
+    -- Auto-release Fire Controller after pulse duration
+    if state.firing and now >= state.fireUntil then
+      setFireState(false)
+      state.firing = false
+      logLine(string.format("%04d FIRE OFF (shot #%d done | mass=%.2f)", tick, state.shotsFired, mass))
+      flushLog()
+    end
+
+    if tick % 10 == 0 then
       state.pwr = readPowerStatus()
+    end
+    if tick % 50 == 0 then
       state.fuelL = readTankMb(tankL)
       state.fuelR = readTankMb(tankR)
     end
@@ -1022,12 +1085,17 @@ local function flightLoop()
           print(string.format("Sensor(%s): %s | scans:%d", sensorKind, state.sensorErr, state.scanCount))
         end
       end
-      print(string.format("Main:%.0f RCS:%.0f | V:%s | Fuel:%s/%s",
-        mainSum, rcsSum,
+      local batV = (state.pwr.batV and math.abs(state.pwr.batV) > 0.05) and state.pwr.batV
+        or (state.pwr.batRMS and state.pwr.batRMS > 0.05) and state.pwr.batRMS
+        or state.pwr.batV
+      local fireStatus = not fireDev and "NONE" or (state.firing and "FIRING!" or ("RDY#" .. state.shotsFired))
+      print(string.format("Bat(P2):%s | Pwr:%s | Fuel:%s/%s",
+        batV and string.format("%.1fV", batV) or "-",
         state.pwr.v and string.format("%.0fV", state.pwr.v) or "-",
         state.fuelL and string.format("%.0fk", state.fuelL / 1000) or "-",
         state.fuelR and string.format("%.0fk", state.fuelR / 1000) or "-"))
-      print("[F]Follow [L]LandWool [Spc/Shf]+-1m [X]Off")
+      print(string.format("Fire(P1):%-7s | Main:%.0f RCS:%.0f", fireStatus, mainSum, rcsSum))
+      print("[R]Fire [F]Fol [L]Land [Spc/Shf]Y [X]Off")
     end
   end
 end
@@ -1039,6 +1107,21 @@ local function keyLoop()
     if key == keys.x then
       state.running = false
       break
+    elseif key == keys.r or key == keys.enter then
+      if fireDev then
+        state.shotsFired = state.shotsFired + 1
+        state.firing = true
+        state.fireUntil = os.clock() + FIRE_PULSE_SEC
+        setFireState(true)
+        local stNow = ship.getState()
+        logLine(string.format("USER FIRED CANNON #%d! pos=%s tilt=%.1f mass=%.2f",
+          state.shotsFired, fmtVec(stNow and stNow.position), state.tiltDeg,
+          stNow and tonumber(stNow.mass) or 0))
+        flushLog()
+      else
+        logLine("USER PRESSED FIRE, but no Fire Controller on Pin 1 / back!")
+        flushLog()
+      end
     elseif key == keys.l then
       state.mode = "LAND_SEARCH"
       state.followOn = false
@@ -1086,6 +1169,7 @@ local okRun, errRun = pcall(function()
   parallel.waitForAny(flightLoop, sensorLoop, keyLoop)
 end)
 
+setFireState(false)
 pcall(thrusters.release)
 logLine(string.format("=== FLIGHT END ok=%s err=%s lastErr=%s ===",
   tostring(okRun), tostring(errRun), tostring(state.lastErr)))
