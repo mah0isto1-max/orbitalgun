@@ -1,14 +1,14 @@
 -- ============================================================================
--- missile.lua (v1.6) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
+-- missile.lua (v1.7) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
 -- Mission Profile:
---   1. BOOST  : Launch vertically, climb to APOGEE_Y (default 400), tilt-steer
---               toward (targetX, targetZ).
---   2. CRUISE : If still > 22m horizontally from target at apogee, cruise at
---               APOGEE_Y until directly over the target.
+--   1. BOOST  : Launch STRICTLY VERTICALLY on the spot (holding launchX, launchZ)
+--               all the way up to APOGEE_Y (default 400).
+--   2. CRUISE : Hold APOGEE_Y and fly horizontally to (targetX, targetZ),
+--               braking smoothly to a dead stop directly over the target.
 --   3. FLIP   : Cut main engine, pitch 180 deg via top RCS so HE shell nose
 --               points STRAIGHT DOWN.
---   4. DIVE   : Terminal guided supersonic dive (nose/HE shell down) with
---               main engine pushing downward and steering onto (targetX, targetZ)!
+--   4. DIVE   : Vertical guided dive (nose/HE shell down) centered over target
+--               with zero-overshoot braking and instant impact cutoff!
 --
 -- Usage:
 --   missile <targetX> <targetZ> [apogeeY]
@@ -16,17 +16,18 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "1.6"
+local VERSION          = "1.7"
 local DEFAULT_APOGEE_Y = 400.0
-local CLEAR_HEIGHT     = 14.0  -- m straight vertical climb off pad before tilting
-local MAX_BOOST_TILT   = 26.0  -- deg max tilt during ascent
-local MAX_CRUISE_TILT  = 30.0  -- deg max tilt during high-alt transit
+local CLEAR_HEIGHT     = 8.0   -- m straight climb off pad before holding launch X/Z
+local MAX_BOOST_TILT   = 12.0  -- deg max trim tilt during vertical climb on the spot
+local MAX_CRUISE_TILT  = 32.0  -- deg max tilt during high-alt horizontal transit
 local MAX_DIVE_TILT    = 32.0  -- deg max tilt during high-altitude dive centering
 local MAX_DIVE_SPEED   = 120.0 -- m/s cap in dive (prevents >200 m/s physics/collision crash!)
 local TERMINAL_LOCK_H  = 30.0  -- m above launchY: lock strictly vertical nose-down for clean HE impact
-local MAX_CLIMB_SPEED  = 32.0  -- m/s max ascent speed
-local MAX_CRUISE_SPEED = 28.0  -- m/s max horizontal cruise speed
-local FLIP_DIST_H      = 22.0  -- m horizontal distance to trigger 180-deg flip
+local MAX_CLIMB_SPEED  = 34.0  -- m/s max vertical ascent speed
+local MAX_CRUISE_SPEED = 32.0  -- m/s max horizontal cruise speed at apogee
+local FLIP_DIST_H      = 3.5   -- m horizontal distance over target to trigger 180-deg flip
+local FLIP_MAX_HSPD    = 3.0   -- m/s max horizontal speed before flipping
 local FLIP_DONE_DEG    = 18.0  -- deg from straight-down to begin powered dive
 local MAX_LOG_TICKS    = 2000
 
@@ -131,7 +132,9 @@ local st0      = ship.getState()
 local rawMass0 = tonumber(st0.mass) or 10.0
 local grav0    = st0.gravity or { x = 0, y = -11.0, z = 0 }
 local p0       = st0.position or { x = 0, y = 0, z = 0 }
+local launchX  = p0.x
 local launchY  = p0.y
+local launchZ  = p0.z
 
 -- Auto-scale attitude PID from inertia tensor
 local KP_TILT, KD_TILT, MAX_TORQUE = 120.0, 140.0, 300.0
@@ -304,8 +307,8 @@ local function flightLoop()
 
     -- ---------- Phase Transitions ----------
     if phase == "BOOST" then
-      if pos.y >= apogeeY - 12.0 then
-        if hDist <= FLIP_DIST_H and hSpd < 14.0 then
+      if pos.y >= apogeeY - 6.0 then
+        if hDist <= FLIP_DIST_H and hSpd <= FLIP_MAX_HSPD then
           phase = "FLIP"
           rebuildNozzles(true) -- refresh CoM lever arms after fuel burn!
         else
@@ -315,7 +318,7 @@ local function flightLoop()
         flushLog()
       end
     elseif phase == "CRUISE" then
-      if hDist <= FLIP_DIST_H and hSpd < 14.0 then
+      if hDist <= FLIP_DIST_H and hSpd <= FLIP_MAX_HSPD then
         phase = "FLIP"
         rebuildNozzles(true) -- refresh CoM lever arms after fuel burn!
         logLine(string.format("%04d PHASE -> FLIP (pos=%s hDist=%.1f hSpd=%.1f)", tick, fmtVec(pos), hDist, hSpd))
@@ -344,17 +347,21 @@ local function flightLoop()
       local desVy = clamp(errY * 0.65, -12.0, MAX_CLIMB_SPEED)
       local ay = clamp((desVy - vy) * 1.6, -gMag * 0.55, (mainCap / math.max(1.0, mass)) - gMag)
 
-      -- Horizontal tilt steering (skip while clearing launch pad)
+      -- BOOST holds (launchX, launchZ) straight up on the spot; CRUISE flies to (targetX, targetZ)!
       local ax, az = 0.0, 0.0
       if (pos.y - launchY) > CLEAR_HEIGHT then
+        local refErrX = (phase == "BOOST") and (launchX - pos.x) or errX
+        local refErrZ = (phase == "BOOST") and (launchZ - pos.z) or errZ
+        local refDist = math.sqrt(refErrX * refErrX + refErrZ * refErrZ)
+
         local maxTiltDeg = (phase == "BOOST") and MAX_BOOST_TILT or MAX_CRUISE_TILT
         local maxHorizA  = gMag * math.tan(math.rad(maxTiltDeg))
         local desVx, desVz = 0.0, 0.0
-        if hDist > 0.05 then
-          local brakeSpd = math.sqrt(2.0 * 2.5 * hDist)
-          local desSpd   = math.min(MAX_CRUISE_SPEED, hDist * 0.45, brakeSpd)
-          desVx = (errX / hDist) * desSpd
-          desVz = (errZ / hDist) * desSpd
+        if refDist > 0.05 then
+          local brakeSpd = math.sqrt(2.0 * math.max(1.5, maxHorizA * 0.45) * refDist)
+          local desSpd   = math.min(MAX_CRUISE_SPEED, refDist * 0.50, brakeSpd)
+          desVx = (refErrX / refDist) * desSpd
+          desVz = (refErrZ / refDist) * desSpd
         end
         ax = (desVx - vx) * 1.5
         az = (desVz - vz) * 1.5
