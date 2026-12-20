@@ -1,5 +1,5 @@
 -- ============================================================================
--- missile.lua (v1.1) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
+-- missile.lua (v1.2) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
 -- Mission Profile:
 --   1. BOOST  : Launch vertically, climb to APOGEE_Y (default 400), tilt-steer
 --               toward (targetX, targetZ).
@@ -16,13 +16,13 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "1.1"
+local VERSION          = "1.2"
 local DEFAULT_APOGEE_Y = 400.0
 local CLEAR_HEIGHT     = 14.0  -- m straight vertical climb off pad before tilting
 local MAX_BOOST_TILT   = 26.0  -- deg max tilt during ascent
 local MAX_CRUISE_TILT  = 30.0  -- deg max tilt during high-alt transit
-local MAX_DIVE_TILT    = 28.0  -- deg max tilt during terminal dive
-local TERMINAL_LOCK_H  = 28.0  -- m above launchY: lock straight vertical nose-down for clean HE impact
+local MAX_DIVE_TILT    = 26.0  -- deg max tilt during terminal dive
+local TERMINAL_LOCK_H  = 25.0  -- m above launchY: lock straight vertical nose-down for clean HE impact
 local MAX_CLIMB_SPEED  = 32.0  -- m/s max ascent speed
 local MAX_CRUISE_SPEED = 28.0  -- m/s max horizontal cruise speed
 local FLIP_DIST_H      = 22.0  -- m horizontal distance to trigger 180-deg flip
@@ -246,7 +246,6 @@ local function flightLoop()
   local prevPos = p0
   local vx, vy, vz = 0, 0, 0
   local peakDownSpd = 0.0
-  local impactTicks = 0
 
   while running do
     tick = tick + 1
@@ -335,14 +334,14 @@ local function flightLoop()
         local maxTiltDeg = (phase == "BOOST") and MAX_BOOST_TILT or MAX_CRUISE_TILT
         local maxHorizA  = gMag * math.tan(math.rad(maxTiltDeg))
         local desVx, desVz = 0.0, 0.0
-        if hDist > 0.5 then
+        if hDist > 0.05 then
           local brakeSpd = math.sqrt(2.0 * 3.0 * hDist)
-          local desSpd   = math.min(MAX_CRUISE_SPEED, hDist * 0.85, brakeSpd)
+          local desSpd   = math.min(MAX_CRUISE_SPEED, hDist * 0.65, brakeSpd)
           desVx = (errX / hDist) * desSpd
           desVz = (errZ / hDist) * desSpd
         end
-        ax = (desVx - vx) * 1.4
-        az = (desVz - vz) * 1.4
+        ax = (desVx - vx) * 1.2
+        az = (desVz - vz) * 1.2
         local aMag = math.sqrt(ax*ax + az*az)
         if aMag > maxHorizA then
           local s = maxHorizA / aMag
@@ -363,48 +362,48 @@ local function flightLoop()
       fyLoc = 0.0
 
     elseif phase == "DIVE" then
-      -- Impact detection: once diving fast (>20 m/s), sudden stop -> cut engines immediately!
+      -- Instant impact detection: once diving fast (>25 m/s), any sudden stop or bounce -> cut engines!
       if (-vy) > peakDownSpd then peakDownSpd = -vy end
-      if peakDownSpd > 20.0 and math.abs(vy) < 3.0 then
-        impactTicks = impactTicks + 1
-        if impactTicks >= 2 then
-          abortReason = string.format("IMPACT! Miss=%.1fm PeakVy=-%.1fm/s", hDist, peakDownSpd)
-          logLine(string.format("%04d %s pos=%s", tick, abortReason, fmtVec(pos)))
-          flushLog()
-          running = false
-          break
-        end
-      else
-        impactTicks = 0
+      if peakDownSpd > 25.0 and vy > -5.0 then
+        abortReason = string.format("IMPACT! Miss=%.1fm PeakVy=-%.1fm/s", hDist, peakDownSpd)
+        logLine(string.format("%04d %s pos=%s", tick, abortReason, fmtVec(pos)))
+        flushLog()
+        running = false
+        break
       end
 
-      -- Terminal Guided Supersonic Dive! Nose (HE shell) points DOWN + steers onto (targetX, targetZ)
-      local hAbove = pos.y - launchY
+      -- True Zero-Effort-Miss (ZEM) Guided Supersonic Dive!
+      local hAbove = math.max(0.0, pos.y - launchY)
       local diveThrustA = math.max(8.0, (mainCap / math.max(1.0, mass)) * 0.85)
       local ax, az = 0.0, 0.0
 
       if hAbove > TERMINAL_LOCK_H then
-        -- High/mid altitude: smooth proportional guidance without low-tGo blowup
-        local downSpd = math.max(15.0, -vy)
-        local tGo = clamp(hAbove / downSpd, 0.85, 12.0)
+        -- Exact time-to-impact including downward acceleration (gravity + engine)
+        local downSpd = math.max(10.0, -vy)
+        local aDown = math.max(5.0, gMag + diveThrustA * 0.85)
+        local tGoExact = (-downSpd + math.sqrt(downSpd * downSpd + 2.0 * aDown * hAbove)) / aDown
+        local tGo = clamp(tGoExact, 0.55, 15.0)
+
+        -- Predicted miss at impact -> pure ZEM lateral acceleration (no conflicting vx braking!)
         local missX = errX - vx * tGo
         local missZ = errZ - vz * tGo
-        ax = (1.6 * missX) / (tGo * tGo) + (errX * 0.9 - vx * 1.3)
-        az = (1.6 * missZ) / (tGo * tGo) + (errZ * 0.9 - vz * 1.3)
+        ax = (2.2 * missX) / (tGo * tGo)
+        az = (2.2 * missZ) / (tGo * tGo)
 
-        local maxLatA = diveThrustA * math.tan(math.rad(MAX_DIVE_TILT))
+        -- Smoothly taper max tilt to 0 as we approach TERMINAL_LOCK_H (prevents sudden pitch jerks)
+        local taper = clamp((hAbove - TERMINAL_LOCK_H) / 70.0, 0.0, 1.0)
+        local effMaxTilt = MAX_DIVE_TILT * taper
+        local maxLatA = diveThrustA * math.tan(math.rad(effMaxTilt))
         local aMag = math.sqrt(ax*ax + az*az)
         if aMag > maxLatA then
-          local s = maxLatA / aMag
+          local s = (aMag > 1e-6) and (maxLatA / aMag) or 0.0
           ax, az = ax * s, az * s
         end
       end
-      -- Below TERMINAL_LOCK_H: ax=az=0 -> lock strictly vertical nose-down for clean HE shell hit!
 
-      -- Point +upWorld downward & toward (ax, az) so thrust drives HE shell into target!
+      -- Point +upWorld downward & toward (ax, az) so thrust drives HE shell straight into target!
       desiredUp = normalize({ x = ax, y = -diveThrustA, z = az })
       local align = math.max(0.0, dot(upWorld, desiredUp))
-      -- Full power dive once nose is pointed down!
       fyLoc = clamp(mainCap * align, 0.0, mainCap)
     end
 
@@ -419,10 +418,16 @@ local function flightLoop()
       z = wz - upWorld.z * wAxial,
     }
 
+    -- During FLIP, use lighter damping while >45 deg away so it whips 180 deg fast at apex
+    local kdUse = KD_TILT
+    if phase == "FLIP" and attErrDeg > 45.0 then
+      kdUse = KD_TILT * 0.45
+    end
+
     local torqueW = {
-      x = clamp(attErrW.x * KP_TILT - wPerp.x * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
-      y = clamp(attErrW.y * KP_TILT - wPerp.y * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
-      z = clamp(attErrW.z * KP_TILT - wPerp.z * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+      x = clamp(attErrW.x * KP_TILT - wPerp.x * kdUse, -MAX_TORQUE, MAX_TORQUE),
+      y = clamp(attErrW.y * KP_TILT - wPerp.y * kdUse, -MAX_TORQUE, MAX_TORQUE),
+      z = clamp(attErrW.z * KP_TILT - wPerp.z * kdUse, -MAX_TORQUE, MAX_TORQUE),
     }
     local tLoc = quatRotateInv(q, torqueW)
 
