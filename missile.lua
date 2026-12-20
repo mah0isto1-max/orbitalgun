@@ -1,5 +1,5 @@
 -- ============================================================================
--- missile.lua (v1.5) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
+-- missile.lua (v1.6) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
 -- Mission Profile:
 --   1. BOOST  : Launch vertically, climb to APOGEE_Y (default 400), tilt-steer
 --               toward (targetX, targetZ).
@@ -16,12 +16,12 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "1.5"
+local VERSION          = "1.6"
 local DEFAULT_APOGEE_Y = 400.0
 local CLEAR_HEIGHT     = 14.0  -- m straight vertical climb off pad before tilting
 local MAX_BOOST_TILT   = 26.0  -- deg max tilt during ascent
 local MAX_CRUISE_TILT  = 30.0  -- deg max tilt during high-alt transit
-local MAX_DIVE_TILT    = 24.0  -- deg max tilt during high-altitude dive centering
+local MAX_DIVE_TILT    = 32.0  -- deg max tilt during high-altitude dive centering
 local MAX_DIVE_SPEED   = 120.0 -- m/s cap in dive (prevents >200 m/s physics/collision crash!)
 local TERMINAL_LOCK_H  = 30.0  -- m above launchY: lock strictly vertical nose-down for clean HE impact
 local MAX_CLIMB_SPEED  = 32.0  -- m/s max ascent speed
@@ -405,21 +405,22 @@ local function flightLoop()
       local tGoExact = (-downSpd + math.sqrt(downSpd * downSpd + 2.0 * aDown * hAbove)) / aDown
 
       if hAbove > TERMINAL_LOCK_H and tGoExact > 0.35 then
-        -- Actively center (x, z) -> (targetX, targetZ) AND zero out (vx, vz) -> 0
-        -- so the missile drops strictly vertically instead of diagonally!
-        local desVx, desVz = 0.0, 0.0
-        if hDist > 0.05 then
-          local desSpd = math.min(26.0, hDist * 0.75)
-          desVx = (errX / hDist) * desSpd
-          desVz = (errZ / hDist) * desSpd
-        end
-        ax = (desVx - vx) * 1.45
-        az = (desVz - vz) * 1.45
-
         -- Smoothly taper max tilt down to 0 near TERMINAL_LOCK_H for a razor-straight vertical impact
         local taper = clamp((hAbove - TERMINAL_LOCK_H) / 60.0, 0.0, 1.0)
         local effMaxTilt = MAX_DIVE_TILT * taper
         local maxLatA = diveThrustA * math.tan(math.rad(effMaxTilt))
+
+        -- Physics braking curve: guarantees zero overshoot when centering over (targetX, targetZ)!
+        local desVx, desVz = 0.0, 0.0
+        if hDist > 0.05 then
+          local brakeSpd = math.sqrt(2.0 * math.max(1.2, maxLatA * 0.55) * hDist)
+          local desSpd   = math.min(26.0, hDist * 0.60, brakeSpd)
+          desVx = (errX / hDist) * desSpd
+          desVz = (errZ / hDist) * desSpd
+        end
+        ax = (desVx - vx) * 1.6
+        az = (desVz - vz) * 1.6
+
         local aMag = math.sqrt(ax*ax + az*az)
         if aMag > maxLatA then
           local s = (aMag > 1e-6) and (maxLatA / aMag) or 0.0
