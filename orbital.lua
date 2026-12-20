@@ -10,7 +10,7 @@
 --      - Locks onto a single Red Wool pad cluster (no jumping between pads).
 -- ============================================================================
 
-local VERSION           = "4.8"
+local VERSION           = "4.9"
 local FIRE_PIN          = 1     -- Signal 1: Create Radar Fire Controller
 local BATT_PIN          = 2     -- Signal 2: Battery voltage probe (cee.getSignalVoltage)
 local FIRE_PULSE_SEC    = 0.60  -- seconds to hold fireOn() per shot
@@ -360,6 +360,10 @@ for _, t in ipairs(rawList) do
   if a3 < -0.5 then capNZ = capNZ + mt end
 
   local isRcs = (tostring(t.type):find("rcs") ~= nil) or (t.nozzle ~= nil)
+  if not isRcs then
+    logLine(string.format("  MAIN THRUSTER: id=%s type=%s maxT=%.1f pos=%s dir=%s",
+      tostring(t.id), tostring(t.type), mt, fmtVec(pos), fmtVec(d)))
+  end
   local reg = isRcs and 0.08 or 1e-4
 
   local denom = W_FORCE * (a1*a1 + a2*a2 + a3*a3)
@@ -456,6 +460,8 @@ local state = {
   curYaw       = getYaw(fwd0),
   targetYaw    = getYaw(fwd0),
   altInt       = 0.0,
+  tiltIntX     = 0.0,
+  tiltIntZ     = 0.0,
   tiltDeg      = 0.0,
   lastErr      = "OK",
   pwr          = readPowerStatus(),
@@ -1021,10 +1027,20 @@ local function flightLoop()
     state.tiltDeg = tiltDeg
     local yawErr = state.recovering and 0.0 or wrapAngle(state.targetYaw - curYaw)
 
+    -- Attitude integral trim (cancels asymmetric thrust / fuel imbalance / CoM shift!)
+    if not state.recovering and tiltDeg < 15.0 then
+      local kiTilt = 0.35 * KP_TILT
+      state.tiltIntX = clamp(state.tiltIntX + tiltErr.x * kiTilt * dt, -260.0, 260.0)
+      state.tiltIntZ = clamp(state.tiltIntZ + tiltErr.z * kiTilt * dt, -260.0, 260.0)
+    else
+      state.tiltIntX = state.tiltIntX * 0.85
+      state.tiltIntZ = state.tiltIntZ * 0.85
+    end
+
     local torqueW = {
-      x = clamp(tiltErr.x * KP_TILT - wx * KD_TILT, -MAX_TORQUE_TILT, MAX_TORQUE_TILT),
-      y = clamp(yawErr    * KP_YAW  - wy * KD_YAW,  -MAX_TORQUE_YAW,  MAX_TORQUE_YAW),
-      z = clamp(tiltErr.z * KP_TILT - wz * KD_TILT, -MAX_TORQUE_TILT, MAX_TORQUE_TILT),
+      x = clamp(tiltErr.x * KP_TILT - wx * KD_TILT + state.tiltIntX, -MAX_TORQUE_TILT, MAX_TORQUE_TILT),
+      y = clamp(yawErr    * KP_YAW  - wy * KD_YAW,                   -MAX_TORQUE_YAW,  MAX_TORQUE_YAW),
+      z = clamp(tiltErr.z * KP_TILT - wz * KD_TILT + state.tiltIntZ, -MAX_TORQUE_TILT, MAX_TORQUE_TILT),
     }
     local tLoc = quatRotateInv(q, torqueW)
 
@@ -1032,6 +1048,22 @@ local function flightLoop()
 
     local okT, errT = pcall(thrusters.setAll, thrustsMap)
     state.lastErr = okT and "OK" or tostring(errT)
+
+    -- Periodically refresh thruster maxThrust (handles mid-flight refueling / fuel changes!)
+    if tick % 25 == 0 then
+      local okL, freshList = pcall(thrusters.list)
+      if okL and type(freshList) == "table" then
+        local byId = {}
+        for _, ft in ipairs(freshList) do byId[ft.id] = tonumber(ft.maxThrust) or 0 end
+        for i = 1, #nozzles do
+          local newMt = byId[nozzles[i].id]
+          if newMt ~= nil then
+            nozzles[i].maxT = newMt
+            if nozzles[i].u > newMt then nozzles[i].u = newMt end
+          end
+        end
+      end
+    end
 
     -- Auto-release Fire Controller after pulse duration
     if state.firing and now >= state.fireUntil then
