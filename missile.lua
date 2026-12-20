@@ -1,5 +1,5 @@
 -- ============================================================================
--- missile.lua (v1.3) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
+-- missile.lua (v1.4) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
 -- Mission Profile:
 --   1. BOOST  : Launch vertically, climb to APOGEE_Y (default 400), tilt-steer
 --               toward (targetX, targetZ).
@@ -16,12 +16,13 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "1.3"
+local VERSION          = "1.4"
 local DEFAULT_APOGEE_Y = 400.0
 local CLEAR_HEIGHT     = 14.0  -- m straight vertical climb off pad before tilting
 local MAX_BOOST_TILT   = 26.0  -- deg max tilt during ascent
 local MAX_CRUISE_TILT  = 30.0  -- deg max tilt during high-alt transit
 local MAX_DIVE_TILT    = 26.0  -- deg max tilt during terminal dive
+local MAX_DIVE_SPEED   = 120.0 -- m/s cap in dive (prevents >200 m/s physics/collision crash!)
 local TERMINAL_LOCK_H  = 20.0  -- m above launchY: lock straight vertical nose-down for clean HE impact
 local MAX_CLIMB_SPEED  = 32.0  -- m/s max ascent speed
 local MAX_CRUISE_SPEED = 28.0  -- m/s max horizontal cruise speed
@@ -389,23 +390,26 @@ local function flightLoop()
 
       -- True Zero-Effort-Miss (ZEM) Guided Supersonic Dive!
       local hAbove = math.max(0.0, pos.y - launchY)
-      local diveThrustA = math.max(8.0, (mainCap / math.max(1.0, mass)) * 0.85)
+      local downSpdNow = math.max(0.0, -vy)
+      -- Throttle down above MAX_DIVE_SPEED to avoid >200 m/s collision crashes while keeping steering thrust
+      local speedScale = clamp((MAX_DIVE_SPEED + 15.0 - downSpdNow) / 30.0, 0.20, 1.0)
+      local cmdMain = mainCap * speedScale
+      local diveThrustA = math.max(6.0, (cmdMain / math.max(1.0, mass)) * 0.85)
       local ax, az = 0.0, 0.0
 
-      if hAbove > TERMINAL_LOCK_H then
-        -- Exact time-to-impact including downward acceleration (gravity + engine)
-        local downSpd = math.max(10.0, -vy)
-        local aDown = math.max(5.0, gMag + diveThrustA * 0.85)
-        local tGoExact = (-downSpd + math.sqrt(downSpd * downSpd + 2.0 * aDown * hAbove)) / aDown
-        local tGo = clamp(tGoExact, 0.55, 15.0)
+      local downSpd = math.max(10.0, downSpdNow)
+      local aDown = math.max(5.0, gMag + diveThrustA * 0.85)
+      local tGoExact = (-downSpd + math.sqrt(downSpd * downSpd + 2.0 * aDown * hAbove)) / aDown
 
-        -- Predicted miss at impact -> pure ZEM lateral acceleration (no conflicting vx braking!)
-        local missX = errX - vx * tGo
-        local missZ = errZ - vz * tGo
-        ax = (2.2 * missX) / (tGo * tGo)
-        az = (2.2 * missZ) / (tGo * tGo)
+      if hAbove > TERMINAL_LOCK_H and tGoExact > 0.35 then
+        -- Use EXACT unclamped tGoExact for miss prediction (prevents false reversal near ground!)
+        local missX = errX - vx * tGoExact
+        local missZ = errZ - vz * tGoExact
+        local tDenom = clamp(tGoExact, 0.65, 15.0)
+        ax = (2.2 * missX) / (tDenom * tDenom)
+        az = (2.2 * missZ) / (tDenom * tDenom)
 
-        -- Smoothly taper max tilt to 0 as we approach TERMINAL_LOCK_H (prevents sudden pitch jerks)
+        -- Smoothly taper max tilt to 0 as we approach TERMINAL_LOCK_H
         local taper = clamp((hAbove - TERMINAL_LOCK_H) / 45.0, 0.0, 1.0)
         local effMaxTilt = MAX_DIVE_TILT * taper
         local maxLatA = diveThrustA * math.tan(math.rad(effMaxTilt))
@@ -419,7 +423,7 @@ local function flightLoop()
       -- Point +upWorld downward & toward (ax, az) so thrust drives HE shell straight into target!
       desiredUp = normalize({ x = ax, y = -diveThrustA, z = az })
       local align = math.max(0.0, dot(upWorld, desiredUp))
-      fyLoc = clamp(mainCap * align, 0.0, mainCap)
+      fyLoc = clamp(cmdMain * align, 0.0, mainCap)
     end
 
     -- ---------- Attitude Torque (Pitch & Roll only, ignore spin around Y) ----------
@@ -438,7 +442,7 @@ local function flightLoop()
       -- Cascade rate-limited flip controller: tracks desired pitch rate toward straight-down
       -- while actively killing 100% of sideways tumble wPerp (no KP saturation!)
       local attRad = math.sqrt(attErrW.x*attErrW.x + attErrW.y*attErrW.y + attErrW.z*attErrW.z)
-      local desRate = clamp(attRad * 1.8, 0.0, 1.8) -- rad/s (~103 deg/s max flip speed)
+      local desRate = clamp(attRad * 1.4, 0.0, 1.15) -- rad/s (~66 deg/s within RCS authority)
       local desWx, desWy, desWz = 0.0, 0.0, 0.0
       if attRad > 1e-4 then
         local s = desRate / attRad
