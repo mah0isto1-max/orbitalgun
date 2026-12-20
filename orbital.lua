@@ -10,7 +10,7 @@
 --      - Locks onto a single Red Wool pad cluster (no jumping between pads).
 -- ============================================================================
 
-local VERSION           = "4.7"
+local VERSION           = "4.8"
 local FIRE_PIN          = 1     -- Signal 1: Create Radar Fire Controller
 local BATT_PIN          = 2     -- Signal 2: Battery voltage probe (cee.getSignalVoltage)
 local FIRE_PULSE_SEC    = 0.60  -- seconds to hold fireOn() per shot
@@ -934,8 +934,8 @@ local function flightLoop()
       end
       local maxDesc = (errY < -2.5) and 6.0 or MAX_DESCENT_VEL
       local desiredVy = clamp(errY * KP_ALT, -maxDesc, MAX_CLIMB_VEL)
-      -- Active upward recoil suppression: cut main engines & blast 100% -Y RCS downward!
-      if not state.recovering and (vy - desiredVy) > 1.2 then
+      -- Active upward recoil suppression: cut main engines & blast 100% -Y RCS while moving UP!
+      if not state.recovering and vy > 0.5 and (vy - desiredVy) > 1.2 then
         state.altInt = 0.0
         local maxDownA = gMag + (capNY / math.max(1.0, mass))
         ay = clamp((desiredVy - vy) * 8.0, -maxDownA, 5.0)
