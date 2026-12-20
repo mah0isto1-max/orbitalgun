@@ -1,7 +1,7 @@
 -- ============================================================================
 -- update.lua — Pull latest orbital.lua from GitHub and run it
 -- ============================================================================
-local URL = "https://raw.githubusercontent.com/mah0isto1-max/orbitalgun/main/orbital.lua"
+local URL = "https://raw.githubusercontent.com/mah0isto1-max/orbitalgun/main/orbital.lua?t=" .. tostring(os.epoch("utc"))
 local FILE = "orbital.lua"
 
 print("Downloading latest " .. FILE .. "...")
