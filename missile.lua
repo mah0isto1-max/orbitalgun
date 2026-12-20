@@ -1,5 +1,5 @@
 -- ============================================================================
--- missile.lua (v1.4) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
+-- missile.lua (v1.5) — Guided Ballistic Missile (1 Main Engine + 1 Top RCS)
 -- Mission Profile:
 --   1. BOOST  : Launch vertically, climb to APOGEE_Y (default 400), tilt-steer
 --               toward (targetX, targetZ).
@@ -16,14 +16,14 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "1.4"
+local VERSION          = "1.5"
 local DEFAULT_APOGEE_Y = 400.0
 local CLEAR_HEIGHT     = 14.0  -- m straight vertical climb off pad before tilting
 local MAX_BOOST_TILT   = 26.0  -- deg max tilt during ascent
 local MAX_CRUISE_TILT  = 30.0  -- deg max tilt during high-alt transit
-local MAX_DIVE_TILT    = 26.0  -- deg max tilt during terminal dive
+local MAX_DIVE_TILT    = 24.0  -- deg max tilt during high-altitude dive centering
 local MAX_DIVE_SPEED   = 120.0 -- m/s cap in dive (prevents >200 m/s physics/collision crash!)
-local TERMINAL_LOCK_H  = 20.0  -- m above launchY: lock straight vertical nose-down for clean HE impact
+local TERMINAL_LOCK_H  = 30.0  -- m above launchY: lock strictly vertical nose-down for clean HE impact
 local MAX_CLIMB_SPEED  = 32.0  -- m/s max ascent speed
 local MAX_CRUISE_SPEED = 28.0  -- m/s max horizontal cruise speed
 local FLIP_DIST_H      = 22.0  -- m horizontal distance to trigger 180-deg flip
@@ -340,9 +340,9 @@ local function flightLoop()
     end
 
     if phase == "BOOST" or phase == "CRUISE" then
-      -- Vertical thrust control to reach/hold apogeeY
-      local desVy = clamp(errY * 0.85, -12.0, MAX_CLIMB_SPEED)
-      local ay = clamp((desVy - vy) * 2.2, -gMag * 0.7, (mainCap / math.max(1.0, mass)) - gMag)
+      -- Vertical thrust control to reach/hold apogeeY (smooth deceleration near apogee)
+      local desVy = clamp(errY * 0.65, -12.0, MAX_CLIMB_SPEED)
+      local ay = clamp((desVy - vy) * 1.6, -gMag * 0.55, (mainCap / math.max(1.0, mass)) - gMag)
 
       -- Horizontal tilt steering (skip while clearing launch pad)
       local ax, az = 0.0, 0.0
@@ -351,13 +351,13 @@ local function flightLoop()
         local maxHorizA  = gMag * math.tan(math.rad(maxTiltDeg))
         local desVx, desVz = 0.0, 0.0
         if hDist > 0.05 then
-          local brakeSpd = math.sqrt(2.0 * 3.0 * hDist)
-          local desSpd   = math.min(MAX_CRUISE_SPEED, hDist * 0.65, brakeSpd)
+          local brakeSpd = math.sqrt(2.0 * 2.5 * hDist)
+          local desSpd   = math.min(MAX_CRUISE_SPEED, hDist * 0.45, brakeSpd)
           desVx = (errX / hDist) * desSpd
           desVz = (errZ / hDist) * desSpd
         end
-        ax = (desVx - vx) * 1.2
-        az = (desVz - vz) * 1.2
+        ax = (desVx - vx) * 1.5
+        az = (desVz - vz) * 1.5
         local aMag = math.sqrt(ax*ax + az*az)
         if aMag > maxHorizA then
           local s = maxHorizA / aMag
@@ -388,11 +388,14 @@ local function flightLoop()
         break
       end
 
-      -- True Zero-Effort-Miss (ZEM) Guided Supersonic Dive!
+      -- Vertical-Drop Guided Dive:
+      -- Center over (targetX, targetZ) HIGH UP with vx=vz=0 so the final descent is
+      -- 100% straight vertical nose-down into the exact bullseye!
       local hAbove = math.max(0.0, pos.y - launchY)
       local downSpdNow = math.max(0.0, -vy)
-      -- Throttle down above MAX_DIVE_SPEED to avoid >200 m/s collision crashes while keeping steering thrust
-      local speedScale = clamp((MAX_DIVE_SPEED + 15.0 - downSpdNow) / 30.0, 0.20, 1.0)
+      -- Keep enough main thrust for lateral centering while off-target, then throttle down near MAX_DIVE_SPEED
+      local minScale = (hDist > 2.5 or hSpd > 2.0) and 0.35 or 0.18
+      local speedScale = clamp((MAX_DIVE_SPEED + 15.0 - downSpdNow) / 30.0, minScale, 1.0)
       local cmdMain = mainCap * speedScale
       local diveThrustA = math.max(6.0, (cmdMain / math.max(1.0, mass)) * 0.85)
       local ax, az = 0.0, 0.0
@@ -402,15 +405,19 @@ local function flightLoop()
       local tGoExact = (-downSpd + math.sqrt(downSpd * downSpd + 2.0 * aDown * hAbove)) / aDown
 
       if hAbove > TERMINAL_LOCK_H and tGoExact > 0.35 then
-        -- Use EXACT unclamped tGoExact for miss prediction (prevents false reversal near ground!)
-        local missX = errX - vx * tGoExact
-        local missZ = errZ - vz * tGoExact
-        local tDenom = clamp(tGoExact, 0.65, 15.0)
-        ax = (2.2 * missX) / (tDenom * tDenom)
-        az = (2.2 * missZ) / (tDenom * tDenom)
+        -- Actively center (x, z) -> (targetX, targetZ) AND zero out (vx, vz) -> 0
+        -- so the missile drops strictly vertically instead of diagonally!
+        local desVx, desVz = 0.0, 0.0
+        if hDist > 0.05 then
+          local desSpd = math.min(26.0, hDist * 0.75)
+          desVx = (errX / hDist) * desSpd
+          desVz = (errZ / hDist) * desSpd
+        end
+        ax = (desVx - vx) * 1.45
+        az = (desVz - vz) * 1.45
 
-        -- Smoothly taper max tilt to 0 as we approach TERMINAL_LOCK_H
-        local taper = clamp((hAbove - TERMINAL_LOCK_H) / 45.0, 0.0, 1.0)
+        -- Smoothly taper max tilt down to 0 near TERMINAL_LOCK_H for a razor-straight vertical impact
+        local taper = clamp((hAbove - TERMINAL_LOCK_H) / 60.0, 0.0, 1.0)
         local effMaxTilt = MAX_DIVE_TILT * taper
         local maxLatA = diveThrustA * math.tan(math.rad(effMaxTilt))
         local aMag = math.sqrt(ax*ax + az*az)
