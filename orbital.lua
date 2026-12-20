@@ -10,7 +10,7 @@
 --      - Locks onto a single Red Wool pad cluster (no jumping between pads).
 -- ============================================================================
 
-local VERSION           = "4.6"
+local VERSION           = "4.7"
 local FIRE_PIN          = 1     -- Signal 1: Create Radar Fire Controller
 local BATT_PIN          = 2     -- Signal 2: Battery voltage probe (cee.getSignalVoltage)
 local FIRE_PULSE_SEC    = 0.60  -- seconds to hold fireOn() per shot
@@ -174,13 +174,17 @@ end
 pcall(thrusters.release)
 
 local function readPowerStatus()
-  local info = { v = nil, batV = nil, batRMS = nil }
+  local info = { v = nil, batV = nil, batRMS = nil, batErr = nil }
   if not cee then return info end
   local okV, volts = pcall(cee.getPowerVoltage)
   if okV then info.v = tonumber(volts) end
   if cee.getSignalVoltage then
     local okB, bv = pcall(cee.getSignalVoltage, BATT_PIN)
-    if okB and tonumber(bv) then info.batV = tonumber(bv) end
+    if okB and tonumber(bv) then
+      info.batV = tonumber(bv)
+    elseif not okB then
+      info.batErr = tostring(bv)
+    end
   end
   if cee.getSignalRMS then
     local okR, br = pcall(cee.getSignalRMS, BATT_PIN)
@@ -288,10 +292,11 @@ do
   local pwr = readPowerStatus()
   local aL = readTankMb(tankL)
   local aR = readTankMb(tankR)
-  logLine(string.format("CEE Pwr=%.2fV | Bat(P%d)=%sV (RMS=%sV) | FUEL0 L=%s mB R=%s mB | FIRE=%s | SENSORS=%d (downLidars=%d)",
+  logLine(string.format("CEE Pwr=%.2fV | Bat(P%d)=%sV (RMS=%sV err=%s) | FUEL0 L=%s mB R=%s mB | FIRE=%s | SENSORS=%d (downLidars=%d)",
     pwr.v or -1, BATT_PIN,
     pwr.batV and string.format("%.2f", pwr.batV) or "nil",
     pwr.batRMS and string.format("%.2f", pwr.batRMS) or "nil",
+    tostring(pwr.batErr or "none"),
     tostring(aL), tostring(aR), fireDev and "READY" or "NONE", #sensors, #downLidars))
 end
 
@@ -927,8 +932,16 @@ local function flightLoop()
       if not state.recovering and math.abs(errY) < 2.0 and math.abs(vy) < 1.2 then
         state.altInt = clamp(state.altInt + errY * dt, -2.5, 2.5)
       end
-      local desiredVy = clamp(errY * KP_ALT, -MAX_DESCENT_VEL, MAX_CLIMB_VEL)
-      ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -4.0, 5.0)
+      local maxDesc = (errY < -2.5) and 6.0 or MAX_DESCENT_VEL
+      local desiredVy = clamp(errY * KP_ALT, -maxDesc, MAX_CLIMB_VEL)
+      -- Active upward recoil suppression: cut main engines & blast 100% -Y RCS downward!
+      if not state.recovering and (vy - desiredVy) > 1.2 then
+        state.altInt = 0.0
+        local maxDownA = gMag + (capNY / math.max(1.0, mass))
+        ay = clamp((desiredVy - vy) * 8.0, -maxDownA, 5.0)
+      else
+        ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -4.0, 5.0)
+      end
     end
 
     -- Compute desired forces & desiredUp
