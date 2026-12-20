@@ -13,7 +13,7 @@
 --   - Clickable Quick-Action Buttons + Command Prompt
 -- ============================================================================
 
-local VERSION       = "5.3"
+local VERSION       = "5.4"
 local RADIO_CHANNEL = 77
 local RADIO_PIN     = 1      -- Signal 1: Radio Modem
 local YAW_PIN       = 2      -- Signal 2: Horizontal (Yaw) Controller
@@ -187,19 +187,47 @@ flushLog()
 
 -- ---------- Dish Controller Helpers ----------
 local dish = {
-  autoTrack  = (yawDev ~= nil or pitchDev ~= nil),
-  scanning   = false,
-  yawCmd     = 0.0,
-  pitchCmd   = 25.0,
-  yawSign    = 1.0,  -- flip via 'invy' if horizontal axis is inverted
-  pitchSign  = 1.0,  -- flip via 'invp' if vertical axis is inverted
-  lastAimY   = nil,
-  lastAimP   = nil,
-  lastAimAt  = -999,
-  scanYaw    = 0.0,
-  scanIdx    = 1,
+  autoTrack   = (yawDev ~= nil or pitchDev ~= nil),
+  scanning    = false,
+  yawCmd      = 0.0,
+  pitchCmd    = 25.0,
+  yawSign     = 1.0,  -- flip via 'invy' if horizontal axis is inverted
+  pitchSign   = 1.0,  -- flip via 'invp' if vertical axis is inverted
+  yawOffset   = 0.0,  -- adjust via 'offy <deg>' (0/90/180/-90) to match dish facing
+  pitchOffset = 0.0,  -- adjust via 'offp <deg>' if needed
+  lastBrgY    = nil,
+  lastBrgP    = nil,
+  lastAimAt   = -999,
+  scanYaw     = 0.0,
+  scanIdx     = 1,
   scanPitches = { 25.0, 50.0, 5.0 },
 }
+
+-- Load saved dish calibration if present
+if fs.exists("dish.cfg") then
+  local f = fs.open("dish.cfg", "r")
+  if f then
+    local ok, cfg = pcall(textutils.unserialize, f.readAll())
+    f.close()
+    if ok and type(cfg) == "table" then
+      if tonumber(cfg.yawSign)     then dish.yawSign     = tonumber(cfg.yawSign) end
+      if tonumber(cfg.pitchSign)   then dish.pitchSign   = tonumber(cfg.pitchSign) end
+      if tonumber(cfg.yawOffset)   then dish.yawOffset   = tonumber(cfg.yawOffset) end
+      if tonumber(cfg.pitchOffset) then dish.pitchOffset = tonumber(cfg.pitchOffset) end
+    end
+  end
+end
+
+local function saveDishCfg()
+  local f = fs.open("dish.cfg", "w")
+  if f then
+    f.write(textutils.serialize({
+      yawSign = dish.yawSign, pitchSign = dish.pitchSign,
+      yawOffset = dish.yawOffset, pitchOffset = dish.pitchOffset,
+    }))
+    f.close()
+  end
+end
 
 local function readCtrlAngle(dev, kind, fallback)
   if dev and kind == "ANGLE" and dev.getAngle then
@@ -433,9 +461,9 @@ local function drawHUD()
     setCol(C_BG, dCol); term.write(" " .. dTag .. " ")
     setCol(C_TEXT, C_BG)
     term.write(string.format(" Y:%3.0f P:%+3.0f", dish.yawCmd, dish.pitchCmd))
-    if dish.lastAimY and not compact then
+    if dish.lastBrgY and not compact then
       setCol(C_DIM, C_BG)
-      term.write(string.format(" (err %+.1f/%+.1f)", dish.lastAimY, dish.lastAimP or 0))
+      term.write(string.format(" (brg %.0f/%+.0f)", dish.lastBrgY, dish.lastBrgP or 0))
     end
   end
 
@@ -499,8 +527,8 @@ local function drawHUD()
   clearRow(hintRow, C_BG)
   term.setCursorPos(2, hintRow)
   setCol(C_DIM, C_BG)
-  term.write(compact and "X Z [Y] | y H | invy | invp"
-    or "Cmd: X Z [Y] | y 60 | aim Y P | invy | invp | exit")
+  term.write(compact and "X Z [Y] | offy D | invy/p"
+    or "Cmd: X Z [Y] | y 60 | offy 90 | invy | invp | exit")
 
   setCol(C_TEXT, C_BG)
   term.setCursorPos(cx, cy)
@@ -508,8 +536,6 @@ end
 
 -- ---------- Autonomous Dish Auto-Track & Sweep Coroutine ----------
 local function dishTrackLoop()
-  local prevAimY, prevAimP = nil, nil
-  local lastMoveAt = -999
   local lastScanStepAt = -999
   local logTick = 0
 
@@ -517,86 +543,57 @@ local function dishTrackLoop()
     local now = os.clock()
     logTick = logTick + 1
 
-    -- Read RF bearing directly from CEE Radio (works WITHOUT any data from the other side!)
-    if radioKind == "CEE_RADIO" then
-      local ay, ap, ad, am = nil, nil, nil, nil
-      local aimSrc = "none"
-      if radioDev.getLastAim then
-        local ok, y, p, d, m = pcall(radioDev.getLastAim)
-        if ok and tonumber(y) and tonumber(p) then
-          ay, ap, ad, am, aimSrc = tonumber(y), tonumber(p), tonumber(d), tonumber(m), "aim"
-        end
-      end
-      if not ay and radioDev.getLastBearing then
-        local ok, y, p, _, d, m = pcall(radioDev.getLastBearing)
-        if ok and tonumber(y) and tonumber(p) then
-          ay, ap, ad, am, aimSrc = tonumber(y), tonumber(p), tonumber(d), tonumber(m), "brg"
-        end
-      end
-      if logTick % 10 == 1 then
-        local okE, rErr = pcall(radioDev.getLastError)
-        logLine(string.format("TRACK: src=%s ay=%s ap=%s dist=%s m=%s | scan=%s | Y=%.1f P=%.1f | rErr=%s",
-          aimSrc, tostring(ay), tostring(ap), tostring(ad), tostring(am),
-          tostring(dish.scanning), dish.yawCmd, dish.pitchCmd, okE and tostring(rErr) or "-"))
-        flushLog()
-      end
-
-      if ay and ap then
-        -- Detect fresh reading (value changed or telemetry recently arrived)
-        local fresh = (prevAimY == nil)
-          or (math.abs(ay - prevAimY) > 0.01)
-          or (math.abs(ap - prevAimP) > 0.01)
-          or ((now - lastTelAt) < 1.5)
-        if fresh then
-          dish.lastAimY = ay
-          dish.lastAimP = ap
+    -- Read absolute RF bearing (worldYaw, worldPitch) directly from CEE Radio!
+    -- Works WITHOUT needing any coordinates or code from the other side.
+    if radioKind == "CEE_RADIO" and radioDev.getLastBearing then
+      local ok, by, bp, _, bd, bm = pcall(radioDev.getLastBearing)
+      if ok and tonumber(by) and tonumber(bp) then
+        local newY, newP = tonumber(by), tonumber(bp)
+        local changed = (dish.lastBrgY == nil)
+          or (math.abs(newY - dish.lastBrgY) > 0.005)
+          or (math.abs(newP - dish.lastBrgP) > 0.005)
+          or ((now - lastTelAt) < 2.0)
+        if changed then
+          dish.lastBrgY = newY
+          dish.lastBrgP = newP
           dish.lastAimAt = now
-          prevAimY, prevAimP = ay, ap
-          if ad and ad > 0 then lastDist = ad end
-          if am then lastMargin = am end
+          if tonumber(bd) and tonumber(bd) > 0 then lastDist = tonumber(bd) end
+          if tonumber(bm) then lastMargin = tonumber(bm) end
         end
+      end
+      if logTick % 15 == 1 then
+        logLine(string.format("TRACK: brgY=%s brgP=%s dist=%s m=%s | scan=%s | cmdY=%.1f cmdP=%.1f",
+          tostring(dish.lastBrgY), tostring(dish.lastBrgP), tostring(lastDist), tostring(lastMargin),
+          tostring(dish.scanning), dish.yawCmd, dish.pitchCmd))
+        flushLog()
       end
     end
 
     if dish.autoTrack and (yawDev or pitchDev) then
       local sigAge = now - math.max(lastTelAt, dish.lastAimAt)
 
-      if dish.lastAimY and dish.lastAimP and sigAge < SCAN_AFTER_SEC then
-        -- === CLOSED-LOOP LOCKED TRACKING ===
+      if dish.lastBrgY and dish.lastBrgP and sigAge < SCAN_AFTER_SEC then
+        -- === DIRECT ABSOLUTE LOCKED TRACKING ===
         dish.scanning = false
-        local errY = wrap180(dish.lastAimY)
-        local errP = clamp(dish.lastAimP, -90, 90)
+        local goalYaw   = (dish.yawOffset   + dish.yawSign   * dish.lastBrgY) % 360.0
+        local goalPitch = clamp(dish.pitchOffset + dish.pitchSign * dish.lastBrgP, PITCH_MIN_DEG, PITCH_MAX_DEG)
 
         if yawKind == "ANGLE" or pitchKind == "ANGLE" then
-          if (now - lastMoveAt) >= 0.35 then
-            local moved = false
-            local newYaw, newPitch = nil, nil
-            if yawDev and yawKind == "ANGLE" and math.abs(errY) > AIM_DEADBAND_DEG then
-              local curY = readCtrlAngle(yawDev, yawKind, dish.yawCmd)
-              local stepY = clamp(errY * AIM_GAIN, -AIM_MAX_STEP_DEG, AIM_MAX_STEP_DEG)
-              newYaw = curY + dish.yawSign * stepY
-              moved = true
-            end
-            if pitchDev and pitchKind == "ANGLE" and math.abs(errP) > AIM_DEADBAND_DEG then
-              local curP = readCtrlAngle(pitchDev, pitchKind, dish.pitchCmd)
-              local stepP = clamp(errP * AIM_GAIN, -AIM_MAX_STEP_DEG, AIM_MAX_STEP_DEG)
-              newPitch = curP + dish.pitchSign * stepP
-              moved = true
-            end
-            if moved then
-              setDishAngles(newYaw, newPitch)
-              lastMoveAt = now
-            end
+          local dY = math.abs(wrap180(goalYaw - dish.yawCmd))
+          local dP = math.abs(goalPitch - dish.pitchCmd)
+          if dY > 0.5 or dP > 0.5 then
+            setDishAngles(goalYaw, goalPitch)
           end
         end
 
-        -- Fallback if user wired Create RotationSpeedControllers instead of Yaw/Pitch Controllers
         if yawDev and yawKind == "SPEED" then
-          local rpm = (math.abs(errY) > AIM_DEADBAND_DEG) and clamp(dish.yawSign * errY * 0.8, -32, 32) or 0
+          local errY = wrap180(goalYaw - readCtrlAngle(yawDev, yawKind, dish.yawCmd))
+          local rpm = (math.abs(errY) > AIM_DEADBAND_DEG) and clamp(errY * 0.8, -32, 32) or 0
           pcall(yawDev.setTargetSpeed, rpm)
         end
         if pitchDev and pitchKind == "SPEED" then
-          local rpm = (math.abs(errP) > AIM_DEADBAND_DEG) and clamp(dish.pitchSign * errP * 0.8, -24, 24) or 0
+          local errP = goalPitch - readCtrlAngle(pitchDev, pitchKind, dish.pitchCmd)
+          local rpm = (math.abs(errP) > AIM_DEADBAND_DEG) and clamp(errP * 0.8, -24, 24) or 0
           pcall(pitchDev.setTargetSpeed, rpm)
         end
 
@@ -618,7 +615,6 @@ local function dishTrackLoop()
         end
       end
     else
-      -- Stop speed controllers if autoTrack is turned off
       if yawDev and yawKind == "SPEED" then pcall(yawDev.setTargetSpeed, 0) end
       if pitchDev and pitchKind == "SPEED" then pcall(pitchDev.setTargetSpeed, 0) end
     end
@@ -764,10 +760,30 @@ local function inputLoop()
         end
       elseif c == "invy" then
         dish.yawSign = -dish.yawSign
-        setStatus("Dish Yaw axis inverted (" .. (dish.yawSign > 0 and "+1" or "-1") .. ")", C_YELLOW)
+        saveDishCfg()
+        setStatus("Dish Yaw sign=" .. (dish.yawSign > 0 and "+1" or "-1") .. " (saved)", C_YELLOW)
       elseif c == "invp" then
         dish.pitchSign = -dish.pitchSign
-        setStatus("Dish Pitch axis inverted (" .. (dish.pitchSign > 0 and "+1" or "-1") .. ")", C_YELLOW)
+        saveDishCfg()
+        setStatus("Dish Pitch sign=" .. (dish.pitchSign > 0 and "+1" or "-1") .. " (saved)", C_YELLOW)
+      elseif c == "offy" then
+        local d = tonumber(p[2])
+        if d then
+          dish.yawOffset = d
+          saveDishCfg()
+          setStatus("Dish Yaw offset=" .. d .. " deg (saved)", C_YELLOW)
+        else
+          setStatus("Usage: offy <deg> (e.g. 0, 90, 180, -90)", C_YELLOW)
+        end
+      elseif c == "offp" then
+        local d = tonumber(p[2])
+        if d then
+          dish.pitchOffset = d
+          saveDishCfg()
+          setStatus("Dish Pitch offset=" .. d .. " deg (saved)", C_YELLOW)
+        else
+          setStatus("Usage: offp <deg>", C_YELLOW)
+        end
       elseif c == "track" then
         dish.autoTrack = not dish.autoTrack
         dish.scanning = false
