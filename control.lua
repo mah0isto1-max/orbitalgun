@@ -1,19 +1,50 @@
 -- ============================================================================
--- control.lua (v5.1) — Tactical HUD & Remote Console for Orbital Cannon
+-- control.lua (v5.2) — Tactical HUD + Autonomous Parabolic Dish Auto-Tracker
+-- Hardware on Ground Control Computer:
+--   - Signal 1 (Pin 1) : CEE Radio Modem (cee_radio) -> Channel 77
+--   - Signal 2 (Pin 2) : Horizontal Controller (YawController / RSC)
+--   - Left side        : Vertical Controller (PitchController / RSC)
+--
 -- Features:
---   - Clean color-coded HUD (works on CC Advanced / Standard / Pocket / CEE)
---   - Real-time Signal Quality meter (RF margin / distance / link freshness)
---   - Visual Fuel bars, Power, Mode badge, Position / Target / Attitude
---   - Clickable Quick-Action Buttons ([FIRE!] [LAND] [FOLLOW] [HOLD] [Y+-5] [STOP])
---   - Command prompt for coordinates & manual commands (with Up/Down history)
+--   - Autonomous Dish Tracking via radio.getLastAim() / getLastBearing()
+--     (needs NOTHING from the other side — works purely from RF bearing!)
+--   - Auto-Scan sweep when signal is lost until lock is re-acquired
+--   - Clean color-coded HUD: Signal Quality %, Fuel bars, Power, Mode, Pos/Goal
+--   - Clickable Quick-Action Buttons + Command Prompt
 -- ============================================================================
 
-local VERSION       = "5.1"
+local VERSION       = "5.2"
 local RADIO_CHANNEL = 77
-local MAX_TANK_MB   = 48000 -- reference tank size for fuel bars
+local RADIO_PIN     = 1      -- Signal 1: Radio Modem
+local YAW_PIN       = 2      -- Signal 2: Horizontal (Yaw) Controller
+local PITCH_SIDE    = "left" -- Left side: Vertical (Pitch) Controller
+local MAX_TANK_MB   = 48000  -- reference tank size for fuel bars
 
--- ---------- Auto-detect Radio / Wireless Modem ----------
+-- Dish Auto-Track tuning
+local AIM_DEADBAND_DEG = 1.5   -- deg: don't jitter if within 1.5 deg
+local AIM_GAIN         = 0.70  -- proportional step fraction (smooth, no overshoot)
+local AIM_MAX_STEP_DEG = 25.0  -- max deg adjustment per update
+local PITCH_MIN_DEG    = -15.0
+local PITCH_MAX_DEG    = 85.0
+local SCAN_AFTER_SEC   = 4.0   -- start sweeping if no signal for >4s
+
+-- ---------- Helpers ----------
+local function clamp(v, lo, hi)
+  if v < lo then return lo elseif v > hi then return hi end
+  return v
+end
+
+local function wrap180(deg)
+  while deg > 180 do deg = deg - 360 end
+  while deg < -180 do deg = deg + 360 end
+  return deg
+end
+
+-- ---------- Auto-detect Radio, Yaw Controller (Pin 2), Pitch Controller (Left) ----------
 local radioDev, radioKind, radioLoc = nil, "NONE", "-"
+local yawDev, yawKind, yawLoc       = nil, "NONE", "-"
+local pitchDev, pitchKind, pitchLoc = nil, "NONE", "-"
+
 local function tryBindRadio(dev, pType, loc)
   if radioDev or type(dev) ~= "table" then return end
   local pt = string.lower(tostring(pType or ""))
@@ -33,49 +64,131 @@ local function tryBindRadio(dev, pType, loc)
   end
 end
 
-for _, name in ipairs(peripheral.getNames()) do
-  tryBindRadio(peripheral.wrap(name), peripheral.getType(name), name)
+local function classifyCtrl(dev)
+  if type(dev) ~= "table" then return nil end
+  if type(dev.setAngle) == "function" then return "ANGLE" end
+  if type(dev.setTargetSpeed) == "function" then return "SPEED" end
+  return nil
 end
-if not radioDev and cee then
+
+-- 1) Priority bindings on user's exact ports: Pin 1 (Radio), Pin 2 (Yaw), Left (Pitch)
+if cee then
+  local ok1, h1 = pcall(cee.hasPeripheral, RADIO_PIN)
+  if ok1 and h1 then
+    local _, pt = pcall(cee.getPeripheralType, RADIO_PIN)
+    local okG, dev = pcall(cee.getPeripheral, RADIO_PIN)
+    if okG then tryBindRadio(dev, pt, "pin" .. RADIO_PIN) end
+  end
+  local ok2, h2 = pcall(cee.hasPeripheral, YAW_PIN)
+  if ok2 and h2 then
+    local okG, dev = pcall(cee.getPeripheral, YAW_PIN)
+    local k = okG and classifyCtrl(dev)
+    if k then yawDev, yawKind, yawLoc = dev, k, "pin" .. YAW_PIN end
+  end
+end
+
+do
+  local devL = peripheral.wrap(PITCH_SIDE)
+  local k = classifyCtrl(devL)
+  if k then pitchDev, pitchKind, pitchLoc = devL, k, PITCH_SIDE end
+end
+
+-- 2) Fallback scan on all sides & CEE pins if anything wasn't found on default port
+for _, name in ipairs(peripheral.getNames()) do
+  local dev = peripheral.wrap(name)
+  local pt = string.lower(tostring(peripheral.getType(name) or ""))
+  tryBindRadio(dev, pt, name)
+  if not yawDev and pt:find("yaw") and classifyCtrl(dev) then
+    yawDev, yawKind, yawLoc = dev, classifyCtrl(dev), name
+  elseif not pitchDev and pt:find("pitch") and classifyCtrl(dev) then
+    pitchDev, pitchKind, pitchLoc = dev, classifyCtrl(dev), name
+  end
+end
+if cee then
   local okC, pinCnt = pcall(cee.getSignalCount)
   local maxPins = (okC and tonumber(pinCnt)) or 8
   for pin = 1, maxPins do
     local okHP, hasP = pcall(cee.hasPeripheral, pin)
     if okHP and hasP then
-      local okPT, pType = pcall(cee.getPeripheralType, pin)
+      local _, pt = pcall(cee.getPeripheralType, pin)
+      local pts = string.lower(tostring(pt or ""))
       local okG, dev = pcall(cee.getPeripheral, pin)
-      if okG then tryBindRadio(dev, pType, "pin" .. pin) end
+      if okG then
+        tryBindRadio(dev, pts, "pin" .. pin)
+        if not yawDev and pts:find("yaw") and classifyCtrl(dev) then
+          yawDev, yawKind, yawLoc = dev, classifyCtrl(dev), "pin" .. pin
+        elseif not pitchDev and pts:find("pitch") and classifyCtrl(dev) then
+          pitchDev, pitchKind, pitchLoc = dev, classifyCtrl(dev), "pin" .. pin
+        end
+      end
     end
   end
 end
 
 if not radioDev then
-  error("No Wireless/Ender Modem or CEE Radio found! Attach a modem/antenna and retry.")
+  error("No Radio/Modem found on Pin 1 or any side! Check power (>=110V) and cables.")
 end
 
--- ---------- Theme & Helpers ----------
-local isColor = term.isColor and term.isColor() or false
-local C_BG      = colors.black
-local C_PANEL   = isColor and colors.gray or colors.black
-local C_HDR_BG  = isColor and colors.blue or colors.white
-local C_HDR_FG  = isColor and colors.white or colors.black
-local C_TEXT    = colors.white
-local C_DIM     = isColor and colors.lightGray or colors.white
-local C_CYAN    = isColor and colors.cyan or colors.white
-local C_GREEN   = isColor and colors.lime or colors.white
-local C_YELLOW  = isColor and colors.yellow or colors.white
-local C_ORANGE  = isColor and colors.orange or colors.white
-local C_RED     = isColor and colors.red or colors.white
-local C_DARKRED = isColor and colors.red or colors.white
+-- ---------- Dish Controller Helpers ----------
+local dish = {
+  autoTrack  = (yawDev ~= nil or pitchDev ~= nil),
+  scanning   = false,
+  yawCmd     = 0.0,
+  pitchCmd   = 25.0,
+  yawSign    = 1.0,  -- flip via 'invy' if horizontal axis is inverted
+  pitchSign  = 1.0,  -- flip via 'invp' if vertical axis is inverted
+  lastAimY   = nil,
+  lastAimP   = nil,
+  lastAimAt  = -999,
+  scanYaw    = 0.0,
+  scanIdx    = 1,
+  scanPitches = { 25.0, 50.0, 5.0 },
+}
+
+local function readCtrlAngle(dev, kind, fallback)
+  if dev and kind == "ANGLE" and dev.getAngle then
+    local ok, a = pcall(dev.getAngle)
+    if ok and tonumber(a) then return tonumber(a) end
+  end
+  return fallback
+end
+
+local function setDishAngles(yawDeg, pitchDeg)
+  if yawDeg ~= nil then
+    dish.yawCmd = yawDeg % 360
+    if yawDev and yawKind == "ANGLE" then
+      pcall(yawDev.setAngle, dish.yawCmd)
+    end
+  end
+  if pitchDeg ~= nil then
+    dish.pitchCmd = clamp(pitchDeg, PITCH_MIN_DEG, PITCH_MAX_DEG)
+    if pitchDev and pitchKind == "ANGLE" then
+      pcall(pitchDev.setAngle, dish.pitchCmd)
+    end
+  end
+end
+
+-- Initialize dish angles from current controller readings
+dish.yawCmd   = readCtrlAngle(yawDev, yawKind, 0.0)
+dish.pitchCmd = readCtrlAngle(pitchDev, pitchKind, 25.0)
+
+-- ---------- Theme ----------
+local isColor  = term.isColor and term.isColor() or false
+local C_BG     = colors.black
+local C_PANEL  = isColor and colors.gray or colors.black
+local C_HDR_BG = isColor and colors.blue or colors.white
+local C_HDR_FG = isColor and colors.white or colors.black
+local C_TEXT   = colors.white
+local C_DIM    = isColor and colors.lightGray or colors.white
+local C_CYAN   = isColor and colors.cyan or colors.white
+local C_GREEN  = isColor and colors.lime or colors.white
+local C_YELLOW = isColor and colors.yellow or colors.white
+local C_ORANGE = isColor and colors.orange or colors.white
+local C_RED    = isColor and colors.red or colors.white
 
 local function setCol(fg, bg)
   term.setTextColor(fg or C_TEXT)
   term.setBackgroundColor(bg or C_BG)
-end
-
-local function clamp(v, lo, hi)
-  if v < lo then return lo elseif v > hi then return hi end
-  return v
 end
 
 -- ---------- State ----------
@@ -85,10 +198,10 @@ local tel        = nil
 local lastTelAt  = -999
 local lastDist   = nil
 local lastMargin = nil
-local statusMsg  = "Ready. Click a button or enter X Z [Y]."
+local statusMsg  = "Ready. Dish auto-track " .. (dish.autoTrack and "ON" or "OFF") .. "."
 local statusCol  = C_DIM
 local cmdHistory = {}
-local buttons    = {} -- { x1, x2, y, label, bg, fg, action }
+local buttons    = {}
 
 local function setStatus(msg, col)
   statusMsg = msg
@@ -101,7 +214,7 @@ local function sendCmd(cmdTable)
   cmdTable.seq   = seq
   if radioKind == "CEE_RADIO" then
     local ok, res = pcall(radioDev.publish, "cmd", cmdTable)
-    if not ok then setStatus("Ошибка TX: " .. tostring(res), C_RED) end
+    if not ok then setStatus("TX ERR: " .. tostring(res), C_RED) end
   else
     pcall(radioDev.transmit, RADIO_CHANNEL, RADIO_CHANNEL, cmdTable)
   end
@@ -109,34 +222,29 @@ end
 
 -- ---------- Signal Quality Calculation ----------
 local function getSignalInfo()
-  if not tel then
+  local age = os.clock() - math.max(lastTelAt, dish.lastAimAt)
+  if not tel and dish.lastAimAt < 0 then
     return 0, "NO SIG", C_RED
   end
-  local age = os.clock() - lastTelAt
   if age > 4.0 then
     return 0, "LOST", C_RED
   end
 
   local q = 100
-  -- Freshness penalty
   if age > 1.2 then
     q = q - math.floor((age - 1.2) * 35)
   end
-  -- RF margin (CEE Radio) or distance factor (CC Modem)
   if lastMargin ~= nil then
-    -- margin >= 20 -> 100%, margin 0 -> ~30%
     local mq = clamp(math.floor(30 + lastMargin * 3.5), 10, 100)
     q = math.min(q, mq)
   elseif lastDist ~= nil and lastDist > 0 then
-    -- Wireless modem gentle falloff over 384m
     local dq = clamp(math.floor(100 - (lastDist / 384.0) * 65), 20, 100)
     q = math.min(q, dq)
   end
 
   q = clamp(q, 0, 100)
   local col = (q >= 75) and C_GREEN or ((q >= 40) and C_YELLOW or C_RED)
-  local txt = string.format("%d%%", q)
-  return q, txt, col
+  return q, string.format("%d%%", q), col
 end
 
 local function makeBar(pct, width)
@@ -180,8 +288,8 @@ local function drawHUD()
     elseif mode == "LAND" or mode == "LPAD" then modeCol = C_YELLOW
     elseif mode == "FLIP!" then modeCol = C_RED end
 
-    -- Row 3: Mode + Attitude + Cannon status
-    term.setCursorPos(2, 3)
+    -- Row 2: Mode + Attitude
+    term.setCursorPos(2, 2)
     setCol(C_DIM, C_BG); term.write("MODE  ")
     setCol(C_BG, modeCol); term.write(" " .. mode .. " ")
     setCol(C_DIM, C_BG); term.write("  Tilt:")
@@ -192,16 +300,16 @@ local function drawHUD()
       setCol(C_TEXT, C_BG); term.write(string.format("%d", tonumber(tel.yaw) or 0))
     end
 
-    -- Row 4: Current Position
-    term.setCursorPos(2, 4)
+    -- Row 3: Current Position
+    term.setCursorPos(2, 3)
     setCol(C_DIM, C_BG); term.write("POS   ")
     setCol(C_TEXT, C_BG)
     term.write(string.format("X:%-6.1f Y:%-5.1f Z:%-6.1f",
       tonumber(tel.x) or 0, tonumber(tel.y) or 0, tonumber(tel.z) or 0))
 
-    -- Row 5: Target Position + Distance
+    -- Row 4: Target Position
     local hDist = tonumber(tel.hDist) or 0
-    term.setCursorPos(2, 5)
+    term.setCursorPos(2, 4)
     setCol(C_DIM, C_BG); term.write("GOAL  ")
     setCol(C_CYAN, C_BG)
     term.write(string.format("X:%-6.1f Y:%-5.1f Z:%-6.1f",
@@ -211,22 +319,22 @@ local function drawHUD()
       term.write(hDist < 0.5 and " [OK]" or string.format(" (%.0fm)", hDist))
     end
 
-    -- Row 6: Fuel Bars
+    -- Row 5: Fuel Bars
     local fL = tonumber(tel.fuelL) or 0
     local fR = tonumber(tel.fuelR) or 0
     local pL = clamp(fL / MAX_TANK_MB * 100, 0, 100)
     local pR = clamp(fR / MAX_TANK_MB * 100, 0, 100)
     local colL = (fL < 3000) and C_RED or ((fL < 10000) and C_YELLOW or C_GREEN)
     local colR = (fR < 3000) and C_RED or ((fR < 10000) and C_YELLOW or C_GREEN)
-    term.setCursorPos(2, 6)
+    term.setCursorPos(2, 5)
     setCol(C_DIM, C_BG); term.write("FUEL  L[")
     setCol(colL, C_BG); term.write(makeBar(pL, compact and 4 or 7))
     setCol(C_DIM, C_BG); term.write(string.format("]%2.0fk R[", fL / 1000))
     setCol(colR, C_BG); term.write(makeBar(pR, compact and 4 or 7))
     setCol(C_DIM, C_BG); term.write(string.format("]%2.0fk", fR / 1000))
 
-    -- Row 7: Power + Cannon + Clearance
-    term.setCursorPos(2, 7)
+    -- Row 6: Power + Cannon + Clearance
+    term.setCursorPos(2, 6)
     setCol(C_DIM, C_BG); term.write("PWR   ")
     local v = tonumber(tel.batV) or tonumber(tel.pwrV)
     setCol((v and v < 120) and C_RED or C_GREEN, C_BG)
@@ -247,12 +355,30 @@ local function drawHUD()
       setCol(C_YELLOW, C_BG); term.write(string.format("%.1fm", tonumber(tel.clr) or 0))
     end
   else
-    term.setCursorPos(2, 4)
+    term.setCursorPos(2, 3)
     setCol(C_YELLOW, C_BG)
-    term.write("Waiting for cannon signal (Ch " .. RADIO_CHANNEL .. ")...")
-    term.setCursorPos(2, 6)
+    term.write(dish.scanning and "Scanning sky for signal (Ch " .. RADIO_CHANNEL .. ")..."
+      or ("Waiting for signal on Ch " .. RADIO_CHANNEL .. "..."))
+    term.setCursorPos(2, 5)
     setCol(C_DIM, C_BG)
-    term.write("Radio: " .. radioKind .. " (" .. radioLoc .. ")")
+    term.write("Radio:" .. radioLoc .. " Yaw:" .. yawLoc .. " Pitch:" .. pitchLoc)
+  end
+
+  -- Row 8: Dish Auto-Tracker Status
+  term.setCursorPos(2, 8)
+  setCol(C_DIM, C_BG); term.write("DISH  ")
+  if not yawDev and not pitchDev then
+    setCol(C_DIM, C_BG); term.write("No controllers (Pin2/Left)")
+  else
+    local dTag = not dish.autoTrack and "MAN" or (dish.scanning and "SCAN" or "LOCK")
+    local dCol = not dish.autoTrack and C_DIM or (dish.scanning and C_YELLOW or C_GREEN)
+    setCol(C_BG, dCol); term.write(" " .. dTag .. " ")
+    setCol(C_TEXT, C_BG)
+    term.write(string.format(" Y:%3.0f P:%+3.0f", dish.yawCmd, dish.pitchCmd))
+    if dish.lastAimY and not compact then
+      setCol(C_DIM, C_BG)
+      term.write(string.format(" (err %+.1f/%+.1f)", dish.lastAimY, dish.lastAimP or 0))
+    end
   end
 
   -- 3) SEPARATOR
@@ -274,10 +400,7 @@ local function drawHUD()
         term.setCursorPos(x, row)
         setCol(b[3], b[2])
         term.write(lbl)
-        buttons[#buttons + 1] = {
-          x1 = x, x2 = x + #lbl - 1, y = row,
-          action = b[4],
-        }
+        buttons[#buttons + 1] = { x1 = x, x2 = x + #lbl - 1, y = row, action = b[4] }
         x = x + #lbl + 1
       end
     end
@@ -296,7 +419,15 @@ local function drawHUD()
     { "Y -5",   C_PANEL,  C_TEXT, function() sendCmd({ cmd = "alt", dy = -5 }); setStatus("Altitude -5m", C_CYAN) end },
     { "Y=35",   C_PANEL,  C_TEXT, function() sendCmd({ cmd = "alt", y = 35 });  setStatus("Altitude -> 35m", C_CYAN) end },
     { "Y=60",   C_PANEL,  C_TEXT, function() sendCmd({ cmd = "alt", y = 60 });  setStatus("Altitude -> 60m", C_CYAN) end },
-    { "PING",   C_PANEL,  C_DIM,  function() sendCmd({ cmd = "ping" });         setStatus("Ping sent...", C_DIM) end },
+    { dish.autoTrack and "TRK:ON" or "TRK:OF",
+      dish.autoTrack and C_GREEN or C_PANEL,
+      dish.autoTrack and C_BG or C_DIM,
+      function()
+        dish.autoTrack = not dish.autoTrack
+        dish.scanning = false
+        setStatus("Dish Auto-Track: " .. (dish.autoTrack and "ON" or "OFF"), C_CYAN)
+      end
+    },
   })
 
   -- 5) STATUS LINE & PROMPT HINT
@@ -310,10 +441,122 @@ local function drawHUD()
   clearRow(hintRow, C_BG)
   term.setCursorPos(2, hintRow)
   setCol(C_DIM, C_BG)
-  term.write(compact and "X Z [Y] | y H | fire | exit" or "Cmd: X Z [Y] | y 60 | yaw 90 | fire | land | exit")
+  term.write(compact and "X Z [Y] | y H | invy | invp"
+    or "Cmd: X Z [Y] | y 60 | aim Y P | invy | invp | exit")
 
   setCol(C_TEXT, C_BG)
   term.setCursorPos(cx, cy)
+end
+
+-- ---------- Autonomous Dish Auto-Track & Sweep Coroutine ----------
+local function dishTrackLoop()
+  local prevAimY, prevAimP = nil, nil
+  local lastMoveAt = -999
+  local lastScanStepAt = -999
+
+  while running do
+    local now = os.clock()
+
+    -- Read RF bearing directly from CEE Radio (works WITHOUT any data from the other side!)
+    if radioKind == "CEE_RADIO" then
+      local ay, ap, ad, am = nil, nil, nil, nil
+      if radioDev.getLastAim then
+        local ok, y, p, d, m = pcall(radioDev.getLastAim)
+        if ok and tonumber(y) and tonumber(p) then
+          ay, ap, ad, am = tonumber(y), tonumber(p), tonumber(d), tonumber(m)
+        end
+      end
+      if not ay and radioDev.getLastBearing then
+        local ok, y, p, _, d, m = pcall(radioDev.getLastBearing)
+        if ok and tonumber(y) and tonumber(p) then
+          ay, ap, ad, am = tonumber(y), tonumber(p), tonumber(d), tonumber(m)
+        end
+      end
+
+      if ay and ap then
+        -- Detect fresh reading (value changed or telemetry recently arrived)
+        local fresh = (prevAimY == nil)
+          or (math.abs(ay - prevAimY) > 0.01)
+          or (math.abs(ap - prevAimP) > 0.01)
+          or ((now - lastTelAt) < 1.5)
+        if fresh then
+          dish.lastAimY = ay
+          dish.lastAimP = ap
+          dish.lastAimAt = now
+          prevAimY, prevAimP = ay, ap
+          if ad and ad > 0 then lastDist = ad end
+          if am then lastMargin = am end
+        end
+      end
+    end
+
+    if dish.autoTrack and (yawDev or pitchDev) then
+      local sigAge = now - math.max(lastTelAt, dish.lastAimAt)
+
+      if dish.lastAimY and dish.lastAimP and sigAge < SCAN_AFTER_SEC then
+        -- === CLOSED-LOOP LOCKED TRACKING ===
+        dish.scanning = false
+        local errY = wrap180(dish.lastAimY)
+        local errP = clamp(dish.lastAimP, -90, 90)
+
+        if yawKind == "ANGLE" or pitchKind == "ANGLE" then
+          if (now - lastMoveAt) >= 0.35 then
+            local moved = false
+            local newYaw, newPitch = nil, nil
+            if yawDev and yawKind == "ANGLE" and math.abs(errY) > AIM_DEADBAND_DEG then
+              local curY = readCtrlAngle(yawDev, yawKind, dish.yawCmd)
+              local stepY = clamp(errY * AIM_GAIN, -AIM_MAX_STEP_DEG, AIM_MAX_STEP_DEG)
+              newYaw = curY + dish.yawSign * stepY
+              moved = true
+            end
+            if pitchDev and pitchKind == "ANGLE" and math.abs(errP) > AIM_DEADBAND_DEG then
+              local curP = readCtrlAngle(pitchDev, pitchKind, dish.pitchCmd)
+              local stepP = clamp(errP * AIM_GAIN, -AIM_MAX_STEP_DEG, AIM_MAX_STEP_DEG)
+              newPitch = curP + dish.pitchSign * stepP
+              moved = true
+            end
+            if moved then
+              setDishAngles(newYaw, newPitch)
+              lastMoveAt = now
+            end
+          end
+        end
+
+        -- Fallback if user wired Create RotationSpeedControllers instead of Yaw/Pitch Controllers
+        if yawDev and yawKind == "SPEED" then
+          local rpm = (math.abs(errY) > AIM_DEADBAND_DEG) and clamp(dish.yawSign * errY * 0.8, -32, 32) or 0
+          pcall(yawDev.setTargetSpeed, rpm)
+        end
+        if pitchDev and pitchKind == "SPEED" then
+          local rpm = (math.abs(errP) > AIM_DEADBAND_DEG) and clamp(dish.pitchSign * errP * 0.8, -24, 24) or 0
+          pcall(pitchDev.setTargetSpeed, rpm)
+        end
+
+      else
+        -- === AUTO-SCAN SWEEP (re-acquiring lost signal!) ===
+        dish.scanning = true
+        if (now - lastScanStepAt) >= 0.90 then
+          lastScanStepAt = now
+          dish.scanYaw = (dish.scanYaw + 35.0) % 360.0
+          if dish.scanYaw < 35.0 then
+            dish.scanIdx = (dish.scanIdx % #dish.scanPitches) + 1
+          end
+          if yawKind == "ANGLE" or pitchKind == "ANGLE" then
+            setDishAngles(dish.scanYaw, dish.scanPitches[dish.scanIdx])
+          end
+          if yawDev and yawKind == "SPEED" then pcall(yawDev.setTargetSpeed, 16) end
+          if pitchDev and pitchKind == "SPEED" then pcall(pitchDev.setTargetSpeed, 0) end
+          sendCmd({ cmd = "ping" })
+        end
+      end
+    else
+      -- Stop speed controllers if autoTrack is turned off
+      if yawDev and yawKind == "SPEED" then pcall(yawDev.setTargetSpeed, 0) end
+      if pitchDev and pitchKind == "SPEED" then pcall(pitchDev.setTargetSpeed, 0) end
+    end
+
+    sleep(0.20)
+  end
 end
 
 -- ---------- Receiver Coroutine ----------
@@ -342,7 +585,7 @@ local function rxLoop()
   end
 end
 
--- ---------- Mouse Click Coroutine (Clickable Buttons!) ----------
+-- ---------- Mouse Click Coroutine ----------
 local function clickLoop()
   while running do
     local _, _, mx, my = os.pullEvent("mouse_click")
@@ -437,10 +680,30 @@ local function inputLoop()
         local d = tonumber(p[2])
         if d then
           sendCmd({ cmd = "yaw", deg = d })
-          setStatus("Yaw -> " .. d .. " deg", C_CYAN)
+          setStatus("Cannon Yaw -> " .. d .. " deg", C_CYAN)
         else
           setStatus("Usage: yaw <deg>", C_YELLOW)
         end
+      elseif c == "aim" then
+        local dy, dp = tonumber(p[2]), tonumber(p[3])
+        if dy then
+          dish.autoTrack = false
+          dish.scanning = false
+          setDishAngles(dy, dp)
+          setStatus(string.format("Manual Dish -> Y:%.0f P:%.0f", dish.yawCmd, dish.pitchCmd), C_CYAN)
+        else
+          setStatus("Usage: aim <yaw> [pitch]", C_YELLOW)
+        end
+      elseif c == "invy" then
+        dish.yawSign = -dish.yawSign
+        setStatus("Dish Yaw axis inverted (" .. (dish.yawSign > 0 and "+1" or "-1") .. ")", C_YELLOW)
+      elseif c == "invp" then
+        dish.pitchSign = -dish.pitchSign
+        setStatus("Dish Pitch axis inverted (" .. (dish.pitchSign > 0 and "+1" or "-1") .. ")", C_YELLOW)
+      elseif c == "track" then
+        dish.autoTrack = not dish.autoTrack
+        dish.scanning = false
+        setStatus("Dish Auto-Track: " .. (dish.autoTrack and "ON" or "OFF"), C_CYAN)
       elseif c == "stop" or c == "kill" then
         sendCmd({ cmd = "stop" })
         setStatus("EMERGENCY STOP SENT!", C_RED)
@@ -459,9 +722,11 @@ local function inputLoop()
 end
 
 local ok, err = pcall(function()
-  parallel.waitForAny(rxLoop, clickLoop, refreshLoop, inputLoop)
+  parallel.waitForAny(rxLoop, dishTrackLoop, clickLoop, refreshLoop, inputLoop)
 end)
 
+if yawDev and yawKind == "SPEED" then pcall(yawDev.setTargetSpeed, 0) end
+if pitchDev and pitchKind == "SPEED" then pcall(pitchDev.setTargetSpeed, 0) end
 setCol(C_TEXT, C_BG)
 term.clear()
 term.setCursorPos(1, 1)
