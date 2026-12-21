@@ -1,16 +1,7 @@
 -- ============================================================================
--- missile.lua (v2.1) — ICBM Ballistic Guided Missile (1 Main Engine + 1 Top RCS)
--- Mission Profile (True ICBM Trajectory + Anti-Tunneling Roof Detonation):
---   1. BOOST  : Vertical liftoff off pad, then smooth continuous gravity-turn
---               pitchover up toward apogeeY with zero-overshoot sqrt climb.
---   2. CRUISE : High-speed horizontal transit (~95 m/s), then smooth ICBM
---               reentry glide along the analytic aero-drag coast line down to
---               a ~80m terminal staging shelf above target.
---   3. PUSH   : Smooth forward-plane nose-over through the horizon (compensating
---               universal air drag and top-RCS translation impulse).
---   4. DIVE   : Low-speed (~38-45 m/s, ~1.0 block/substep) Predictive ZEM Strike!
---               Prevents high-speed physics tunneling through 1-block house roofs
---               so the front Impact/Inertia Fuze on the HE shell ALWAYS detonates!
+-- missile.lua v2.2 | Create: Propulsion + Sable
+-- BOOST -> TWR-limited CRUISE -> PUSH -> DIVE
+-- Vertical main engines and lateral, axis-aligned RCS nozzles.
 --
 -- Usage:
 --   missile <targetX> <targetZ> [apogeeY] [targetY]
@@ -18,7 +9,7 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "2.1"
+local VERSION          = "2.2"
 local DEFAULT_CLIMB_H  = 200.0 -- default apogee height above launchY (min Y=145)
 local TERMINAL_STAGE_H = 80.0  -- m above groundY: staging shelf so dive hits at ~38-45 m/s (~1.0 blk/substep)
 local SHELF_DIST       = 115.0 -- m horizontal distance where reentry glide levels onto stageY
@@ -149,15 +140,8 @@ if aero and aero.getUniversalDrag then
   end
 end
 
-local stageY           = groundY + math.min(TERMINAL_STAGE_H, apogeeY - groundY)
-local descentStartDist = SHELF_DIST + math.max(320.0, (apogeeY - stageY) * 1.9)
-
 logLine("================================================================")
 logLine("ICBM MISSILE v" .. VERSION .. " | PC ID: " .. tostring(os.getComputerID()))
-logLine(string.format("LAUNCH: (%.1f, %.1f, %.1f) -> TARGET: X=%.1f Z=%.1f groundY=%.1f | APOGEE=%.1f stageY=%.1f | kDrag=%.4f",
-  launchX, launchY, launchZ, targetX, targetZ, groundY, apogeeY, stageY, kDrag))
-logLine("================================================================")
-
 -- Auto-scale attitude PID from inertia tensor
 local iTiltRef = 126.4
 local KP_TILT, KD_TILT, MAX_TORQUE = 530.0, 340.0, 570.0
@@ -168,31 +152,27 @@ if ship.getInertiaTensor then
     local ixx = (type(inertia[1]) == "table" and tonumber(inertia[1][1])) or 126.4
     local izz = (type(inertia[3]) == "table" and tonumber(inertia[3][3])) or 126.4
     iTiltRef   = math.max(10.0, math.max(ixx, izz))
-    KP_TILT    = clamp(4.2 * iTiltRef, 50.0, 1500.0)
-    KD_TILT    = clamp(2.7 * iTiltRef, 50.0, 1400.0)
-    MAX_TORQUE = clamp(4.5 * iTiltRef, 150.0, 1600.0)
+    KP_TILT, KD_TILT = 4.2 * iTiltRef, 2.7 * iTiltRef
+    MAX_TORQUE = 4.5 * iTiltRef
     logLine(string.format("AUTO-PID (Ixx=%.1f Izz=%.1f): KP=%.0f KD=%.0f MAX_T=%.0f",
       ixx, izz, KP_TILT, KD_TILT, MAX_TORQUE))
   end
 end
 
--- Build / refresh nozzles table for 1 Main + 1 Top RCS (updates CoM lever arms as fuel burns)
-local nozzles = {}
-local mainCap = 0.0
-local maxSingle = 0.0
-local rcsMaxSingle = 120.0
-local rcsArmAvg = 1.54
-local W_FY = 1.0
-local W_TQ = 35.0
+-- Each signed RCS bank fires at a common fraction. Equal opposing
+-- forces at opposite ends then produce torque without translation.
+local nozzles, mains, banks, paired
+local mainCap, maxSingle = 0, 0
+local function bankIndex(axis, torque)
+  return axis + (torque < 0 and 1 or 0)
+end
 
 local function rebuildNozzles(logDetails)
   local rawList = thrusters.list()
   if #rawList == 0 then return false end
-  nozzles = {}
-  mainCap = 0.0
-  maxSingle = 0.0
-  local rcsMaxFound = 0.0
-  local armSum, armCnt = 0.0, 0
+  nozzles, mains, banks = {}, {}, {}
+  mainCap, maxSingle = 0, 0
+  for i = 1, 4 do banks[i] = {cap=0, force=0} end
 
   for _, t in ipairs(rawList) do
     local mt = tonumber(t.maxThrust) or 0
@@ -202,14 +182,19 @@ local function rebuildNozzles(logDetails)
     local qtr = t.torque    or cross(pos, d)
     local isRcs = (tostring(t.type):find("rcs") ~= nil) or (t.nozzle ~= nil)
 
-    if not isRcs and (d.y or 0) > 0.5 then
+    local n = {id=t.id, maxT=mt, x=qtr.x or 0, z=qtr.z or 0, u=0}
+    nozzles[#nozzles+1] = n
+    if not isRcs and (d.y or 0) > 0.99 then
       mainCap = mainCap + mt
+      mains[#mains+1] = n
     elseif isRcs then
-      if mt > rcsMaxFound then rcsMaxFound = mt end
-      local arm = math.max(math.abs(qtr.x or 0), math.abs(qtr.z or 0))
-      if arm > 0.05 then
-        armSum = armSum + arm
-        armCnt = armCnt + 1
+      local pitch = math.abs(n.x) > math.abs(n.z)
+      local torque = pitch and n.x or n.z
+      if math.abs(torque) > 1e-6 then
+        local b = banks[bankIndex(pitch and 1 or 3, torque)]
+        b.cap = b.cap + mt * math.abs(torque)
+        b.force = b.force + mt * (pitch and d.z or -d.x)
+        n.bank = b
       end
     end
 
@@ -218,19 +203,17 @@ local function rebuildNozzles(logDetails)
         tostring(t.id), tostring(t.type), tostring(isRcs), mt, fmtVec(pos), fmtVec(d), fmtVec(qtr)))
     end
 
-    local a2 = d.y or 0
-    local a4, a6 = qtr.x or 0, qtr.z or 0
-    local reg = isRcs and 0.02 or 1e-4
-    local denom = W_FY * (a2 * a2) + W_TQ * (a4 * a4 + a6 * a6) + reg
-    nozzles[#nozzles + 1] = {
-      id = t.id, isRcs = isRcs, maxT = mt,
-      a2 = a2, a4 = a4, a6 = a6,
-      reg = reg, invD = 1.0 / denom, u = 0.0,
-    }
   end
-
-  if rcsMaxFound > 0 then rcsMaxSingle = rcsMaxFound end
-  if armCnt > 0 then rcsArmAvg = armSum / armCnt end
+  paired = true
+  for _,b in ipairs(banks) do
+    if b.cap == 0 or math.abs(b.force) > 1e-5 then paired = false end
+  end
+  if logDetails then
+    for i,b in ipairs(banks) do
+      logLine(string.format("RCS %s maxTorque=%.1f netForce=%.2f",
+        ({"X+","X-","Z+","Z-"})[i], b.cap, b.force))
+    end
+  end
   return true
 end
 
@@ -244,50 +227,104 @@ local massScale  = (rawMass0 > 500 and maxSingle > 0 and maxSingle < 5000) and 0
 local mass0      = rawMass0 * massScale
 local gMag0      = math.max(1.0, math.abs(grav0.y or 11.0))
 local totalDist0 = math.sqrt((targetX - launchX)^2 + (targetZ - launchZ)^2)
-local vCruiseMax = clamp(totalDist0 * 0.25, 24.0, MAX_CRUISE_CAP)
+local function limits(mass, gravity)
+  local twr = mainCap / (mass * gravity)
+  -- Reserve up to 15% of weight for altitude corrections.
+  local reserve = math.min(1.15, 1 + 0.5*math.max(0, twr-1))
+  local tilt = math.deg(math.acos(clamp(reserve / twr, 0, 1)))
+  local speed = math.min(MAX_CRUISE_CAP, 100 * math.max(0, twr - 1))
+  return math.min(tilt, MAX_BOOST_TILT), math.min(tilt, MAX_CRUISE_TILT),
+    math.min(speed, math.max(24, totalDist0 * 0.25))
+end
 
-logLine(string.format("SUMMARY: mass=%.2f weight=%.1f mainCap=%.1f TWR=%.2f rcsMax=%.1f rcsArm=%.2f vCruiseMax=%.1f nozzles=%d",
-  mass0, mass0 * gMag0, mainCap,
-  (mass0 * gMag0 > 0) and (mainCap / (mass0 * gMag0)) or 0,
-  rcsMaxSingle, rcsArmAvg, vCruiseMax, #nozzles))
+if mainCap <= mass0 * gMag0 or mass0 <= 0 then
+  logLine("FATAL: insufficient vertical thrust or invalid mass")
+  if logFile then logFile.close() end
+  error("Check ship mass and main engines")
+end
+-- A balanced couple can turn during free fall without a lateral impulse.
+local shelfHeight = paired and 108.0 or TERMINAL_STAGE_H
+local stageY = math.min(apogeeY, groundY + shelfHeight)
+local descentStartDist = SHELF_DIST + math.max(320.0, (apogeeY-stageY)*1.9)
+logLine("Balanced RCS coast=" .. tostring(paired))
+logLine(string.format("LAUNCH: (%.1f, %.1f, %.1f) -> TARGET: X=%.1f Z=%.1f groundY=%.1f | APOGEE=%.1f stageY=%.1f | kDrag=%.4f",
+  launchX, launchY, launchZ, targetX, targetZ, groundY, apogeeY, stageY, kDrag))
+logLine("================================================================")
+
+local boost0, cruise0, speed0 = limits(mass0, gMag0)
+logLine(string.format("SUMMARY: mass=%.2f weight=%.1f mainCap=%.1f TWR=%.2f tilt=%.1f/%.1f vCruiseMax=%.1f mains=%d nozzles=%d",
+  mass0, mass0*gMag0, mainCap, mainCap/(mass0*gMag0), boost0, cruise0, speed0, #mains, #nozzles))
 logLine("tick dt phase  | posX posY posZ | hDist predR | vx vy vz | attErr dwnDeg | fyLoc tLoc(x,z) | main rcs")
 flushLog()
 
--- Exact Gauss-Seidel (omega = 1.0, u = 0 reset) solver: zero overshoot -> opposing RCS nozzles NEVER fire together!
+-- Fix total thrust first. Gauss-Seidel on pairwise thrust transfers
+-- preserves it exactly, even when every main engine is saturated.
 local function solveMissile(fyLoc, txLoc, tzLoc, allowMain)
-  local r2, r4, r6 = -fyLoc, -txLoc, -tzLoc
-  for i = 1, #nozzles do
-    nozzles[i].u = 0.0
-  end
+  for _,n in ipairs(nozzles) do n.u = 0.0 end
   local omega = 1.0
-  for _ = 1, 30 do
-    for i = 1, #nozzles do
-      local n = nozzles[i]
-      if n.maxT > 0 and (allowMain or n.isRcs) then
-        local grad = W_FY * (n.a2 * r2) + W_TQ * (n.a4 * r4 + n.a6 * r6) + n.reg * n.u
-        local uNew = n.u - omega * grad * n.invD
-        if uNew < 0 then uNew = 0 elseif uNew > n.maxT then uNew = n.maxT end
-        local du = uNew - n.u
-        if du ~= 0 then
-          n.u = uNew
-          r2 = r2 + n.a2 * du
-          r4 = r4 + n.a4 * du
-          r6 = r6 + n.a6 * du
+  local rx, rz = txLoc, tzLoc
+  if allowMain then
+    local fraction = clamp(fyLoc/mainCap, 0, 1)
+    for _,n in ipairs(mains) do
+      n.u = fraction*n.maxT
+      rx, rz = rx-n.x*n.u, rz-n.z*n.u
+    end
+    for sweep = 1, 12 do
+      local changed = false
+      for i,a in ipairs(mains) do
+        for j = i+1, #mains do
+          local b = mains[j]
+          local x, z = a.x-b.x, a.z-b.z
+          local denom = x*x + z*z
+          if denom > 1e-8 then
+            local du = clamp(omega*(x*rx+z*rz)/denom,
+              math.max(-a.u,b.u-b.maxT), math.min(a.maxT-a.u,b.u))
+            if math.abs(du) > 1e-6 then
+              a.u, b.u = a.u+du, b.u-du
+              rx, rz = rx-x*du, rz-z*du
+              changed = true
+            end
+          end
         end
       end
+      if not changed then break end
     end
   end
-  local out = {}
-  local mSum, rSum = 0, 0
-  for i = 1, #nozzles do
-    local n = nozzles[i]
+  for i,b in ipairs(banks) do
+    local request = i <= 2 and rx or rz
+    b.u = b.cap > 0 and clamp((i%2 == 1 and request or -request)/b.cap, 0, 1) or 0
+  end
+  local out, mSum, rSum = {}, 0, 0
+  for _,n in ipairs(nozzles) do
+    if n.bank then
+      n.u = n.maxT*n.bank.u
+      rSum = rSum+n.u
+    else
+      mSum = mSum+n.u
+    end
     out[n.id] = n.u
-    if n.isRcs then rSum = rSum + n.u else mSum = mSum + n.u end
   end
   return out, mSum, rSum
 end
 
--- Minimal vernier base thrust in dive: once descending >= 26 m/s, drops to 2.5% (10 pN)
+-- Maximum torque along a local rotation axis and projected lateral
+-- force per unit torque. A single upper RCS retains its side impulse.
+local function authority(x,z)
+  local bx, bz = banks[bankIndex(1,x)], banks[bankIndex(3,z)]
+  local cap, ratio = math.huge, 0
+  if math.abs(x) > 1e-6 then
+    cap = bx.cap/math.abs(x)
+    if bx.cap > 0 then ratio = x*math.abs(x)*bx.force/bx.cap end
+  end
+  if math.abs(z) > 1e-6 then
+    cap = math.min(cap,bz.cap/math.abs(z))
+    if bz.cap > 0 then ratio = ratio + z*math.abs(z)*bz.force/bz.cap end
+  end
+  if cap == math.huge then cap = 0 end
+  return cap, ratio
+end
+
+-- Minimal vernier base thrust in dive: once descending >= 26 m/s, drops to 2.5%
 -- so gravity (~38-44 m/s = ~1.0 block/substep) sets a clean roof-detonating impact speed!
 local function diveBaseMain(downSpd)
   local speedScale = clamp((MAX_DIVE_SPEED + 8.0 - downSpd) / 20.0, 0.025, 0.35)
@@ -296,8 +333,23 @@ end
 
 -- Forward physics predictor for PUSH & DIVE impact point (px, pz, tRem):
 -- Integrates universal drag (kDrag), vernier dive throttle, attitude lag,
--- AND the exact top-RCS translation impulse during pitchover spin-up & spin-down!
-local function predictPoweredDive(pos, vx, vy, vz, upW, wW, mass, gMag, mode, hasDir, dirX, dirZ)
+-- and signed RCS translation during pitchover spin-up & spin-down!
+local function predictPoweredDive(q, pos, vx, vy, vz, upW, wW, mass, gMag, mode, hasDir, dirX, dirZ)
+  if paired then
+    -- Semi-implicit Sable steps, matching the 40 Hz game integration.
+    local y, travel, scale = pos.y, 0, 1
+    for tick = 1, 720 do
+      scale = scale * (1-kDrag/40)
+      vy = vy - (gMag+kDrag*vy)/40
+      local nextY = y + vy/40
+      if nextY <= groundY and vy < 0 then
+        local frac = clamp((groundY-y)*40/vy, 0, 1)
+        travel = travel + scale*frac/40
+        return pos.x+vx*travel, pos.z+vz*travel, (tick-1+frac)/40
+      end
+      travel, y = travel+scale/40, nextY
+    end
+  end
   local px, py, pz = pos.x, pos.y, pos.z
   local pvx, pvy, pvz = vx, vy, vz
   local step = 0.1
@@ -309,22 +361,23 @@ local function predictPoweredDive(pos, vx, vy, vz, upW, wW, mass, gMag, mode, ha
     wEst = wW.x * dirZ - wW.z * dirX
   end
 
-  local maxRcsT = math.max(30.0, rcsMaxSingle * rcsArmAvg)
-  local armSafe = math.max(0.25, rcsArmAvg)
+  local axis = quatRotateInv(q, {x=dirZ, y=0, z=-dirX})
+  local posCap, posRatio = authority(axis.x, axis.z)
+  local negCap, negRatio = authority(-axis.x, -axis.z)
   local kRate   = KD_TILT * 1.35
   local mSafe   = math.max(1.0, mass)
 
   for k = 1, 180 do
     local desRate = clamp(downAng * 1.65, 0.0, 1.18)
-    local tauEst  = clamp((desRate - wEst) * kRate, -maxRcsT, maxRcsT)
+    local tauEst  = clamp((desRate - wEst) * kRate, -negCap, posCap)
     wEst = wEst + (tauEst / iTiltRef) * step
     downAng = math.max(0.0, downAng - wEst * step)
 
     local uyEst = -math.cos(downAng)
     local sinD  = math.sin(downAng)
 
-    local fRcsFwd = hasDir and ((tauEst / armSafe) * uyEst) or 0.0
-    local fRcsY   = hasDir and (-(tauEst / armSafe) * sinD) or 0.0
+    local lateral = hasDir and tauEst * (tauEst >= 0 and posRatio or negRatio) or 0
+    local fRcsFwd, fRcsY = lateral * uyEst, -lateral * sinD
 
     local aDown, axTh, azTh
     if mode == "DIVE" then
@@ -391,7 +444,6 @@ local function flightLoop()
 
   while running do
     tick = tick + 1
-    local st = ship.getState()
     local now = os.clock()
     local rawDt = now - prevClock
     if rawDt < 0.04 then
@@ -402,6 +454,7 @@ local function flightLoop()
     local dt = clamp(rawDt, 0.04, 0.35)
     prevClock = now
 
+    local st = ship.getState()
     local pos  = st.position
     local q    = st.orientation
     local mass = math.max(1.0, (tonumber(st.mass) or rawMass0) * massScale)
@@ -441,14 +494,18 @@ local function flightLoop()
 
     -- Predict landing point if pushover begins right now
     local predPushX, predPushZ = predictPoweredDive(
-      pos, vx, vy, vz, upWorld, wWorld, mass, gMag, "PUSH", hasDir, dirX, dirZ
+      q, pos, vx, vy, vz, upWorld, wWorld, mass, gMag, "PUSH", hasDir, dirX, dirZ
     )
     local reachPush = (predPushX - pos.x) * dirX + (predPushZ - pos.z) * dirZ
     local predLogReach = reachPush
 
+    local startPush = reachPush >= hDist or hDist <= 24
+    if paired then
+      startPush = reachPush + math.max(0,vFwd)*dt*0.5 >= hDist or hDist < 0.5
+    end
     -- ---------- Phase Transitions ----------
     if phase == "BOOST" then
-      if hClimb >= 50.0 and (reachPush >= hDist or hDist <= 24.0) then
+      if hClimb >= 50.0 and startPush then
         phase = "PUSH"
         rebuildNozzles(false)
         logLine(string.format("%04d PHASE -> PUSH (from BOOST pos=%s hDist=%.1f reach=%.1f vFwd=%.1f)",
@@ -461,7 +518,7 @@ local function flightLoop()
         flushLog()
       end
     elseif phase == "CRUISE" then
-      if reachPush >= hDist or hDist <= 24.0 then
+      if startPush then
         phase = "PUSH"
         rebuildNozzles(false)
         logLine(string.format("%04d PHASE -> PUSH (pos=%s hDist=%.1f reach=%.1f vFwd=%.1f)",
@@ -499,7 +556,7 @@ local function flightLoop()
 
     if phase == "BOOST" or phase == "CRUISE" then
       -- Smooth ICBM altitude profile: hold apogeeY in midcourse, then glide along smooth Hermite S-curve
-      -- down to stageY (~80m above groundY) by SHELF_DIST so final dive hits at ~38-44 m/s!
+      -- down to the selected shelf by SHELF_DIST.
       local refY
       if hDist >= descentStartDist then
         refY = apogeeY
@@ -524,12 +581,13 @@ local function flightLoop()
 
       local ax, az = 0.0, 0.0
       if hClimb > CLEAR_HEIGHT then
+        local boostTilt, cruiseTilt, vCruiseMax = limits(mass, gMag)
         local turnSpan = math.min(165.0, math.max(45.0, (apogeeY - launchY) * 0.75))
         local tiltRamp = clamp((hClimb - CLEAR_HEIGHT) / turnSpan, 0.0, 1.0)
-        local maxTiltDeg = (phase == "BOOST") and (MAX_BOOST_TILT * tiltRamp) or MAX_CRUISE_TILT
+        local maxTiltDeg = (phase == "BOOST") and (boostTilt * tiltRamp) or cruiseTilt
 
         -- Exact analytic Sable drag coast curve dv/dx = -kDrag:
-        -- Cruises at 95 m/s, then coasts smoothly via air drag to ~10 m/s at hDist=90m with ZERO backward tilt!
+        -- Cruises at the TWR cap, then coasts smoothly via air drag to ~10 m/s at hDist=90m with ZERO backward tilt!
         local dragCoastSpd = 10.0 + (kDrag * 0.88) * math.max(0.0, hDist - 90.0)
         local desFwd = math.min(vCruiseMax, dragCoastSpd, math.max(9.0, hDist * 0.35)) * tiltRamp
 
@@ -538,7 +596,8 @@ local function flightLoop()
         az = dirZ * aFwd - vPerpZ * 2.2
 
         local reqY = math.max(2.5, gMag + ay)
-        local maxHorizA = reqY * math.tan(math.rad(maxTiltDeg))
+        local maxHorizA = math.min(reqY * math.tan(math.rad(maxTiltDeg)),
+          math.sqrt(math.max(0, (mainCap/mass)^2 - reqY^2)))
         local aMag = math.sqrt(ax*ax + az*az)
         if aMag > maxHorizA and aMag > 1e-6 then
           local s = maxHorizA / aMag
@@ -552,10 +611,12 @@ local function flightLoop()
       local align = math.max(0.0, dot(upWorld, desiredUp))
       fyLoc = clamp(fMag * align, 0.0, mainCap)
 
+    elseif paired then
+      desiredUp = {x=0,y=-1,z=0}
     elseif phase == "PUSH" then
       local predMode = (upWorld.y < -0.45) and "DIVE" or "PUSH"
       local px, pz, tRem = predictPoweredDive(
-        pos, vx, vy, vz, upWorld, wWorld, mass, gMag, predMode, hasDir, dirX, dirZ
+        q, pos, vx, vy, vz, upWorld, wWorld, mass, gMag, predMode, hasDir, dirX, dirZ
       )
       predLogReach = (px - pos.x) * dirX + (pz - pos.z) * dirZ
       local missX = targetX - px
@@ -601,7 +662,7 @@ local function flightLoop()
       local cmdMain    = diveBaseMain(downSpdNow)
 
       local px, pz, tRem = predictPoweredDive(
-        pos, vx, vy, vz, upWorld, wWorld, mass, gMag, "DIVE", hasDir, dirX, dirZ
+        q, pos, vx, vy, vz, upWorld, wWorld, mass, gMag, "DIVE", hasDir, dirX, dirZ
       )
       predLogReach = (px - pos.x) * dirX + (pz - pos.z) * dirZ
       local missX = targetX - px
@@ -648,7 +709,18 @@ local function flightLoop()
     }
 
     local torqueW
-    if phase == "PUSH" then
+    if paired and (phase == "PUSH" or phase == "DIVE") then
+      local axis = quatRotateInv(q,normalize(attErrW))
+      local brake = authority(-axis.x,-axis.z)/iTiltRef
+      local rate = math.min(1.5, attRad*4, math.sqrt(1.75*brake*attRad))
+      local gain = rate/math.max(attRad,1e-6)
+      local k = iTiltRef*math.min(10, 1/dt)
+      torqueW = {
+        x=k*(attErrW.x*gain-wPerp.x),
+        y=k*(attErrW.y*gain-wPerp.y),
+        z=k*(attErrW.z*gain-wPerp.z),
+      }
+    elseif phase == "PUSH" then
       local desRate = clamp(attRad * 1.65, 0.0, 1.18)
       local desWx, desWy, desWz = 0.0, 0.0, 0.0
       if attRad > 1e-4 then
