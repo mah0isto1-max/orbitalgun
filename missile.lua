@@ -1,5 +1,5 @@
 -- ============================================================================
--- missile.lua v2.6 | Create: Propulsion + Sable
+-- missile.lua v2.7 | Create: Propulsion + Sable
 -- VERTICAL -> BOOST -> COAST -> DIVE. All Y values are world coordinates.
 -- Usage: missile <targetX> <targetZ> [y=<targetY>] or run with no arguments.
 -- Old calls with a numeric third argument still mean X Z apogee [targetY].
@@ -8,20 +8,27 @@
 -- Press X at any time to abort and release the engines and signal.
 -- ============================================================================
 
-local VERSION = "2.6"
+local VERSION = "2.7"
 local TURN_Y = 400
 local APOGEE_Y = 1300
 local FUZE_PIN = 1
-local BURST_HEIGHT = 10      -- blocks above target Y
+local BURST_HEIGHT = 7       -- blocks above target Y
 local BURST_RADIUS = 10      -- horizontal tolerance in blocks
 local SHELL_OFFSET = 6       -- PC 5 at local Y=128, nose shell at Y=134
-local PORT_DELAY = 2/20      -- estimated Minecraft ticks for CEE and CBC
+local GAME_TICK = 1/20
+local PORT_DELAY = 2*GAME_TICK -- estimate for CEE and CBC block updates
 local IDLE_THROTTLE = 0.015 -- final BOOST command before the ten-tick fade
 local MAX_BOOST_TILT = 66.0
 local MAX_SPEED = 95.0
 local MAX_LOG_TICKS = 3500
 
 -- ---------- Math ----------
+local function finite(n)
+  return type(n) == "number" and math.abs(n) < math.huge
+end
+local function validVec(v)
+  return type(v) == "table" and finite(v.x) and finite(v.y) and finite(v.z)
+end
 local function clamp(v, lo, hi)
   if v < lo then return lo elseif v > hi then return hi end
   return v
@@ -96,15 +103,16 @@ elseif args[3] then
   if not targetYArg or args[4] then error("Usage: missile <X> <Z> [y=<targetY>]") end
 end
 local userTargetY = tonumber(targetYArg)
-if not targetX or not targetZ or #args > 4 or (targetYArg and targetYArg ~= "" and not userTargetY) then
+if not finite(targetX) or not finite(targetZ) or #args > 4
+    or (targetYArg and targetYArg ~= "" and not finite(userTargetY)) then
   error("Usage: missile <X> <Z> [y=<targetY>]")
 end
 
 -- The ship can be moved while the operator enters coordinates.
 local function readState()
   local st = ship.getState()
-  local p = st and st.position
-  if not p or not p.x or not p.y or not p.z then error("Missing ship position") end
+  if not st or not validVec(st.position) then error("Invalid ship position") end
+  if not validVec(st.orientation) or not finite(st.orientation.w) then error("Invalid ship orientation") end
   return st
 end
 
@@ -137,24 +145,45 @@ local function backupLog()
   end
 end
 pcall(backupLog)
-local logFile = fs.open(LOG_PATH, "w")
-local function logLine(s) if logFile then logFile.writeLine(s) end end
-local function flushLog() if logFile then logFile.flush() end end
+-- A full CraftOS disk must not interrupt flight or prevent cleanup.
+local opened, handle = pcall(fs.open, LOG_PATH, "w")
+local logFile = opened and handle or nil
+local function closeLog()
+  if logFile then pcall(logFile.close) end
+  logFile = nil
+end
+local function logLine(s)
+  if logFile and not pcall(logFile.writeLine, s) then closeLog() end
+end
+local function flushLog()
+  if logFile and not pcall(logFile.flush) then closeLog() end
+end
 local function fmtVec(v)
   if not v then return "nil" end
   return string.format("(%.2f,%.2f,%.2f)", v.x or 0, v.y or 0, v.z or 0)
 end
 
--- CEE port queries run on the server thread. Keep them out of the
--- last few ticks, where the ship can move ten blocks between samples.
+-- ---------- CEE Signal Port ----------
 local wire = {status="OFF"}
+local function setPort(high)
+  if not cee or not cee.setOutput then return false end
+  local ok, result = pcall(cee.setOutput, FUZE_PIN, high)
+  -- The CEE local-pin fast path returns no value on success.
+  if not ok or result == false then
+    logLine("WIRED set error=" .. tostring(result))
+    return false
+  end
+  wire.high = high
+  return true
+end
+
 local function checkPort()
   if not cee or not cee.getPortCount or not cee.isPortPowered or not cee.setOutput then
     return "NO CEE"
   end
   local count = cee.getPortCount(FUZE_PIN)
   if count ~= 1 then return "PORTS=" .. tostring(count) end
-  cee.setOutput(FUZE_PIN, false)
+  if not setPort(false) then return "ERROR" end
   if not cee.isPortPowered(FUZE_PIN) then return "NO POWER" end
   return "READY"
 end
@@ -169,51 +198,61 @@ local function inspectPort()
 end
 
 local function resetPort()
-  if wire.high then
-    local ok, err = pcall(cee.setOutput, FUZE_PIN, false)
-    wire.high = not ok
-    logLine(ok and "WIRED output=0" or "WIRED reset error=" .. tostring(err))
-  end
+  if wire.high and setPort(false) then logLine("WIRED output=0") end
 end
 
-local function updatePort(tick, now, dt, st, up, vx, vy, vz)
-  if wire.high and now >= wire.resetAt then resetPort() end
+local function updatePort(tick, sampleAt, st, up, vx, vy, vz)
+  if wire.high and sampleAt >= wire.resetAt then resetPort() end
+  -- CEE queries run on the server thread. Recheck once, well before the
+  -- last few ticks, and use the next fresh position after those calls.
+  if not wire.checked then
+    if st.position.y-groundY >= 200 then return end
+    wire.checked = true
+    inspectPort()
+    return
+  end
   if wire.status ~= "READY" or vy >= 0 then return end
   -- ship.position is the moving centre of mass. The two block centres
   -- stay six blocks apart even when adding the port changes the mass.
   local pc = st.computerPosition
-  if not pc then
+  if not validVec(pc) then
     wire.status = "NO PC POS"
     logLine("WIRED disabled: missing computerPosition")
     return
   end
   local height = pc.y + SHELL_OFFSET*up.y - groundY
-  -- CraftOS typically polls every two game ticks. If the best tick falls
-  -- between polls, keep the current RCS setting for one extra game tick.
+  -- Poll intervals vary. Schedule the nearest game tick inside the next
+  -- two ticks instead of assuming the last interval will repeat.
   local untilSignal = (height - BURST_HEIGHT)/(-vy) - PORT_DELAY
-  local wait = math.max(0, math.floor(untilSignal*20 + 0.5)/20)
-  if wait >= math.min(0.15,dt)-1e-4 then return end
-  local delay = wait + PORT_DELAY
-  local expected = height + vy*delay
+  local ticks = math.max(0, math.floor(untilSignal/GAME_TICK + 0.5))
+  if ticks > 2 then return end
+  if ticks > 0 then sleep(ticks*GAME_TICK) end
+  local now = os.clock()
+  local waited = math.max(0, now-sampleAt)
+  local delay = waited + PORT_DELAY
+  local signalHeight = height + vy*waited
+  local expected = signalHeight + vy*PORT_DELAY
   local dx = pc.x + SHELL_OFFSET*up.x + vx*delay - targetX
   local dz = pc.z + SHELL_OFFSET*up.z + vz*delay - targetZ
   local distance = math.sqrt(dx*dx + dz*dz)
-  if height <= 0 or up.y >= 0 or distance > BURST_RADIUS then
+  local reason
+  if expected <= 0 then reason = "late"
+  elseif up.y >= 0 then reason = "orientation"
+  elseif distance > BURST_RADIUS then reason = "distance" end
+  if reason then
     wire.status = "SKIPPED"
+  elseif setPort(true) then
+    wire.status, wire.resetAt = "SENT", now + 5*GAME_TICK
   else
-    if wait > 0 then sleep(wait) end
-    wire.high, wire.resetAt = true, os.clock() + 0.25
-    local ok, err = pcall(cee.setOutput, FUZE_PIN, true)
-    wire.status = ok and "SENT" or "ERROR"
-    if not ok then
-      logLine("WIRED set error=" .. tostring(err))
-      resetPort()
-    end
+    -- A failed write may have reached the mod. Clear it without retrying high.
+    wire.status, wire.high, wire.resetAt = "ERROR", true, now
+    resetPort()
   end
   -- This records a requested signal, not confirmation of a CBC explosion.
-  logLine(string.format("%04d WIRED pin=%d %s sampleHeight=%.2f wait=%.2f expected=%.2f hDist=%.2f",
-    tick, FUZE_PIN, wire.status, height, wait, expected, distance))
-  flushLog()
+  logLine(string.format("%04d WIRED pin=%d %s sampleHeight=%.2f wait=%.2f signalHeight=%.2f expected=%.2f hDist=%.2f%s",
+    tick, FUZE_PIN, wire.status, height, waited, signalHeight, expected, distance,
+    reason and " reason=" .. reason or ""))
+  return true
 end
 
 -- Query Sable universal drag (default 0.09 s^-1 verified in Sable DimensionPhysics)
@@ -246,7 +285,7 @@ end
 
 -- Each signed RCS bank fires at a common fraction. Equal opposing
 -- forces at opposite ends then produce torque without translation.
-local nozzles, mains, banks, paired
+local nozzles, mains, banks, transfers, paired
 local mainCap, maxSingle = 0, 0
 local function bankIndex(axis, torque)
   return axis + (torque < 0 and 1 or 0)
@@ -270,6 +309,7 @@ local function rebuildNozzles()
     local n = {id=t.id, maxT=mt, x=qtr.x or 0, z=qtr.z or 0, u=0}
     nozzles[#nozzles+1] = n
     if not isRcs and (d.y or 0) > 0.99 then
+      n.idle = mt*IDLE_THROTTLE
       mainCap = mainCap + mt
       mains[#mains+1] = n
     elseif isRcs then
@@ -286,6 +326,18 @@ local function rebuildNozzles()
     logLine(string.format("  NOZZLE id=%s type=%s rcs=%s maxT=%.1f pos=%s dir=%s trq=%s",
       tostring(t.id), tostring(t.type), tostring(isRcs), mt, fmtVec(pos), fmtVec(d), fmtVec(qtr)))
   end
+  -- Cache the fixed geometry once, preserving Gauss-Seidel sweep order.
+  transfers = {}
+  for i,a in ipairs(mains) do
+    for j = i+1, #mains do
+      local b = mains[j]
+      local x,z = a.x-b.x, a.z-b.z
+      local denom = x*x + z*z
+      if denom > 1e-8 then
+        transfers[#transfers+1] = {a=a, b=b, x=x, z=z, denom=denom}
+      end
+    end
+  end
   paired = true
   for i,b in ipairs(banks) do
     if b.cap == 0 or math.abs(b.force) > 1e-5 then paired = false end
@@ -297,7 +349,7 @@ end
 
 if not rebuildNozzles() then
   logLine("FATAL: thrusters.list() is empty!")
-  flushLog(); if logFile then logFile.close() end
+  closeLog()
   error("No thrusters found on missile!")
 end
 
@@ -314,7 +366,7 @@ end
 
 if mainCap <= mass0 * gMag0 or mass0 <= 0 then
   logLine("FATAL: insufficient vertical thrust or invalid mass")
-  if logFile then logFile.close() end
+  closeLog()
   error("Check ship mass and main engines")
 end
 logLine(string.format("PROFILE ARC verticalY=%d peakY=%d RCS=attitude-only balanced=%s",
@@ -342,21 +394,14 @@ local function solveMissile(fyLoc, txLoc, tzLoc, allowMain)
     local sweeps = fraction <= IDLE_THROTTLE + 1e-6 and 0 or 12
     for sweep = 1, sweeps do
       local changed = false
-      for i,a in ipairs(mains) do
-        for j = i+1, #mains do
-          local b = mains[j]
-          local x, z = a.x-b.x, a.z-b.z
-          local denom = x*x + z*z
-          if denom > 1e-8 then
-            local du = clamp(omega*(x*rx+z*rz)/denom,
-              math.max(a.maxT*IDLE_THROTTLE-a.u,b.u-b.maxT),
-              math.min(a.maxT-a.u,b.u-b.maxT*IDLE_THROTTLE))
-            if math.abs(du) > 1e-6 then
-              a.u, b.u = a.u+du, b.u-du
-              rx, rz = rx-x*du, rz-z*du
-              changed = true
-            end
-          end
+      for _,pair in ipairs(transfers) do
+        local a,b,x,z = pair.a,pair.b,pair.x,pair.z
+        local du = clamp(omega*(x*rx+z*rz)/pair.denom,
+          math.max(a.idle-a.u,b.u-b.maxT), math.min(a.maxT-a.u,b.u-b.idle))
+        if math.abs(du) > 1e-6 then
+          a.u, b.u = a.u+du, b.u-du
+          rx, rz = rx-x*du, rz-z*du
+          changed = true
         end
       end
       if not changed then break end
@@ -444,6 +489,9 @@ local function burnCommand(t, dy, vy, g, fall, ex, ez, vx, vz)
 end
 
 local function guideArc(state, phase, pos, vx, vy, vz, ex, ez, dist, mass, g, dt, up, airborne)
+  if not airborne then
+    return "VERTICAL", {x=0, y=1, z=0}, mainCap, 0
+  end
   local height = APOGEE_Y-pos.y
   local extra, top = rise(vy,g)
   if not state.fall or state.gravity ~= g then
@@ -452,9 +500,6 @@ local function guideArc(state, phase, pos, vx, vy, vz, ex, ez, dist, mass, g, dt
   local fh = motion(top+state.fall)
   local reach = (vx*ex+vz*ez)*fh/math.max(0.01,dist)
   if phase == "VERTICAL" then
-    if not airborne then
-      return phase, {x=0, y=1, z=0}, mainCap, reach
-    end
     if pos.y < TURN_Y then
       -- Hold the launch column. No target-dependent tilt below TURN_Y.
       local ax = clamp(0.3*(launchX-pos.x)-0.9*vx, -0.6, 0.6)
@@ -546,6 +591,59 @@ local function guideArc(state, phase, pos, vx, vy, vz, ex, ez, dist, mass, g, dt
   return phase, tangent, 0, reach, omega
 end
 
+-- The first throttle change after the turn reveals the command delay.
+local function measureLag(arc, vx, vy, vz, gMag, dt)
+  local s = arc.sample
+  local f, _, r = motion(dt)
+  local k = retention/f
+  local ax,ay,az = (vx-s.vx*r)*k,(vy-s.vy*r)*k+gMag,(vz-s.vz*r)*k
+  local measured = math.sqrt(ax*ax+ay*ay+az*az)
+  arc.lag = dt * clamp((measured-s.new)/(s.old-s.new), 0, 1)
+  logLine(string.format("COMMAND delay=%.3fs",arc.lag))
+  arc.sample = nil
+end
+
+-- Pitch and roll only. Ignore spin around the ship's local Y axis.
+local function attitudeTorque(q, upWorld, desiredUp, angular, rateRef, flipAxis, dt)
+  local angVelDeg = validVec(angular) and angular or { x = 0, y = 0, z = 0 }
+  local wx = math.rad(angVelDeg.x)
+  local wy = math.rad(angVelDeg.y)
+  local wz = math.rad(angVelDeg.z)
+  local wWorld = { x = wx, y = wy, z = wz }
+
+  local attErrW, attErrDeg, attRad = computeAttError(upWorld, desiredUp, flipAxis)
+  local wAxial = dot(wWorld, upWorld)
+  local wPerp = {
+    x = wx - upWorld.x * wAxial,
+    y = wy - upWorld.y * wAxial,
+    z = wz - upWorld.z * wAxial,
+  }
+
+  local torqueW
+  if rateRef then
+    -- Track the changing tangent, including the turn through apogee.
+    -- Leave time to arrest a large rotation on shallow flights.
+    local axis = quatRotateInv(q, normalize(attErrW))
+    local brake = authority(-axis.x,-axis.z)/iTiltRef
+    local lag = 0.15 + dt*0.5
+    local stopRate = math.sqrt(2*brake*attRad + (brake*lag)^2) - brake*lag
+    local gain = math.min(2.6, stopRate/math.max(1e-6,attRad))
+    local k = iTiltRef * math.min(5.0, 0.7/dt)
+    torqueW = {
+      x=k*(rateRef.x + gain*attErrW.x-wPerp.x),
+      y=k*(rateRef.y + gain*attErrW.y-wPerp.y),
+      z=k*(rateRef.z + gain*attErrW.z-wPerp.z),
+    }
+  else
+    torqueW = {
+      x = clamp(attErrW.x * KP_TILT - wPerp.x * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+      y = clamp(attErrW.y * KP_TILT - wPerp.y * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+      z = clamp(attErrW.z * KP_TILT - wPerp.z * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+    }
+  end
+  return quatRotateInv(q, torqueW), attErrDeg
+end
+
 -- ---------- Flight State ----------
 local running = true
 local phase = "VERTICAL"
@@ -558,15 +656,20 @@ local function flightLoop()
   local vx, vy, vz = 0, 0, 0
   local peakDownSpd = 0.0
   local peakY, maxSlip, tailTime = launchY, 0, 0
-  local arc = {}
-  local airborne = false
+  local arc, airborne = {}, false
+  local diveSlip = 0
 
+  local function logSummary(event)
+    logLine(string.format("FLIGHT peakY=%.2f maxSlip=%.1f tailFirst=%.2fs diveSlip=%.1f event=%s",
+      peakY, maxSlip, tailTime, diveSlip, event))
+    flushLog()
+  end
   while running do
     tick = tick + 1
     local now = os.clock()
     local rawDt = now - prevClock
     if rawDt < 0.04 then
-      sleep(0.05)
+      sleep(GAME_TICK)
       now = os.clock()
       rawDt = now - prevClock
     end
@@ -574,13 +677,14 @@ local function flightLoop()
     prevClock = now
 
     local st = readState()
+    local sampleAt = os.clock()
     local pos  = st.position
     local q    = st.orientation
     local mass = math.max(1.0, (tonumber(st.mass) or rawMass0) * massScale)
     local grav = st.gravity or grav0
     local gMag = math.max(1.0, math.abs(grav.y or 11.0))
 
-    if st.velocity and st.velocity.x then
+    if validVec(st.velocity) then
       vx, vy, vz = st.velocity.x, st.velocity.y, st.velocity.z
     else
       vx = (pos.x - prevPos.x) / dt
@@ -596,7 +700,6 @@ local function flightLoop()
         launchX,launchY,launchZ = pos.x,pos.y,pos.z
         groundY = userTargetY or launchY
         peakY = launchY
-        arc = {}
       elseif vy > 0.5 then
         airborne = true
         logLine(string.format("LAUNCH: (%.2f, %.2f, %.2f) -> TARGET: X=%.2f Z=%.2f groundY=%.2f | APOGEE=%d",
@@ -606,12 +709,6 @@ local function flightLoop()
       if math.max(pos.y,groundY) >= APOGEE_Y then error("Start above fixed peak") end
     end
     prevPos = pos
-
-    local angVelDeg = st.angularVelocity or { x = 0, y = 0, z = 0 }
-    local wx = math.rad(angVelDeg.x or 0)
-    local wy = math.rad(angVelDeg.y or 0)
-    local wz = math.rad(angVelDeg.z or 0)
-    local wWorld = { x = wx, y = wy, z = wz }
 
     local upWorld = quatRotate(q, { x = 0, y = 1, z = 0 })
     local downDeg = math.deg(math.acos(clamp(-upWorld.y, -1.0, 1.0)))
@@ -626,21 +723,10 @@ local function flightLoop()
     local vFwd = vx*dirX + vz*dirZ
     local prevPhase = phase
     local desiredUp, fyLoc, predLogReach, rateRef
-    -- Estimate the game's command delay from the first throttle step
-    -- after the turn. Compare actual velocity change with both settings.
-    if arc.sample then
-      local s = arc.sample
-      local f, _, r = motion(dt)
-      local k = retention/f
-      local ax,ay,az = (vx-s.vx*r)*k,(vy-s.vy*r)*k+gMag,(vz-s.vz*r)*k
-      local measured = math.sqrt(ax*ax+ay*ay+az*az)
-      arc.lag = dt * clamp((measured-s.new)/(s.old-s.new), 0, 1)
-      logLine(string.format("COMMAND delay=%.3fs",arc.lag))
-      arc.sample = nil
-    end
+    if arc.sample then measureLag(arc, vx, vy, vz, gMag, dt) end
     phase, desiredUp, fyLoc, predLogReach, rateRef = guideArc(
       arc,phase,pos,vx,vy,vz,errX,errZ,hDist,mass,gMag,dt,upWorld,airborne)
-    if phase == "BOOST" and not arc.cut and not arc.lag and arc.thrust and st.velocity
+    if phase == "BOOST" and not arc.cut and not arc.lag and arc.thrust and validVec(st.velocity)
         and math.abs(arc.thrust-fyLoc) > 0.04*mainCap then
       arc.sample = {vx=vx,vy=vy,vz=vz,old=arc.thrust/mass,new=fyLoc/mass}
     end
@@ -657,63 +743,11 @@ local function flightLoop()
       if peakDownSpd > 15.0 and vy > -5.0 then
         abortReason = string.format("IMPACT! Miss=%.2fm PeakVy=-%.1fm/s", hDist, peakDownSpd)
         logLine(string.format("%04d %s pos=%s downDeg=%.1f", tick, abortReason, fmtVec(pos), downDeg))
-        logLine(string.format("FLIGHT peakY=%.2f maxSlip=%.1f tailFirst=%.2fs (speed > 2)",
-          peakY, maxSlip, tailTime))
-        flushLog()
+        logSummary("IMPACT")
         running = false
         break
       end
-      -- Recheck once with ample time left, away from the turn at apogee.
-      if not wire.checked and pos.y-groundY < 200 then
-        wire.checked = true
-        inspectPort()
-      end
-      if wire.checked then updatePort(tick, now, dt, st, upWorld, vx, vy, vz) end
     end
-
-    -- ---------- Guidance Law per Phase ----------
-    local flipAxis = { x = 1, y = 0, z = 0 }
-    if hasDir and phase == "BOOST" then
-      flipAxis = normalize({ x = dirZ, y = 0, z = -dirX })
-    end
-
-    -- ---------- Attitude Torque (Pitch & Roll only, ignore spin around axial Y) ----------
-    local attErrW, attErrDeg, attRad = computeAttError(upWorld, desiredUp, flipAxis)
-    local wAxial = dot(wWorld, upWorld)
-    local wPerp = {
-      x = wx - upWorld.x * wAxial,
-      y = wy - upWorld.y * wAxial,
-      z = wz - upWorld.z * wAxial,
-    }
-
-    local torqueW
-    if rateRef then
-      -- Track the changing tangent, including the turn through apogee.
-      -- Leave time to arrest a large rotation on shallow flights.
-      local axis = quatRotateInv(q, normalize(attErrW))
-      local brake = authority(-axis.x,-axis.z)/iTiltRef
-      local lag = 0.15 + dt*0.5
-      local stopRate = math.sqrt(2*brake*attRad + (brake*lag)^2) - brake*lag
-      local gain = math.min(2.6, stopRate/math.max(1e-6,attRad))
-      local k = iTiltRef * math.min(5.0, 0.7/dt)
-      torqueW = {
-        x=k*(rateRef.x + gain*attErrW.x-wPerp.x),
-        y=k*(rateRef.y + gain*attErrW.y-wPerp.y),
-        z=k*(rateRef.z + gain*attErrW.z-wPerp.z),
-      }
-    else
-      torqueW = {
-        x = clamp(attErrW.x * KP_TILT - wPerp.x * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
-        y = clamp(attErrW.y * KP_TILT - wPerp.y * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
-        z = clamp(attErrW.z * KP_TILT - wPerp.z * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
-      }
-    end
-    local tLoc = quatRotateInv(q, torqueW)
-
-    local allowMain = (phase == "VERTICAL" or phase == "BOOST") and fyLoc > 0.5
-    local thrustsMap, mSum, rSum = solveMissile(fyLoc, tLoc.x, tLoc.z, allowMain)
-    local okSet, errSet = pcall(thrusters.setAll, thrustsMap)
-    if not okSet then error("thrusters.setAll: " .. tostring(errSet)) end
 
     local speed = math.sqrt(vx*vx + vy*vy + vz*vz)
     local slip = speed > 1 and math.deg(math.acos(clamp(
@@ -722,6 +756,23 @@ local function flightLoop()
       maxSlip = math.max(maxSlip, slip)
       if slip > 90 then tailTime = tailTime + dt end
     end
+    if phase == "DIVE" then
+      diveSlip = math.max(diveSlip, slip)
+      -- Save the summary before the nose block can remove the computer.
+      if updatePort(tick, sampleAt, st, upWorld, vx, vy, vz) then logSummary(wire.status) end
+    end
+
+    local flipAxis = { x = 1, y = 0, z = 0 }
+    if hasDir and phase == "BOOST" then
+      flipAxis = normalize({ x = dirZ, y = 0, z = -dirX })
+    end
+
+    local tLoc, attErrDeg = attitudeTorque(q, upWorld, desiredUp, st.angularVelocity, rateRef, flipAxis, dt)
+    local allowMain = (phase == "VERTICAL" or phase == "BOOST") and fyLoc > 0.5
+    local thrustsMap, mSum, rSum = solveMissile(fyLoc, tLoc.x, tLoc.z, allowMain)
+    local okSet, errSet = pcall(thrusters.setAll, thrustsMap)
+    if not okSet then error("thrusters.setAll: " .. tostring(errSet)) end
+
     if tick <= MAX_LOG_TICKS then
       logLine(string.format(
         "%04d %.2f %-6s | %.1f %.1f %.1f | %.1f %.1f | %+.1f %+.1f %+.1f | %.1f %.1f | %.0f (%+.1f,%+.1f) | %.0f %.0f | %.1f",
@@ -741,6 +792,7 @@ local function flightLoop()
       print(string.format("HSpd: %.1f | Vy: %+.1f m/s", hSpdNow, vy))
       print(string.format("Slip: %.1f deg | M:%.0f R:%.0f", slip, mSum, rSum))
       print(string.format("CEE %d: %s | Y+%d", FUZE_PIN, wire.status, BURST_HEIGHT))
+      if not logFile then print("Log unavailable") end
       print("[X] ABORT")
     end
   end
@@ -765,7 +817,7 @@ resetPort()
 pcall(thrusters.release)
 logLine(string.format("=== MISSILE END ok=%s err=%s reason=%s ===", tostring(okRun), tostring(errRun), abortReason))
 flushLog()
-if logFile then logFile.close() end
+closeLog()
 
 term.clear()
 term.setCursorPos(1, 1)
