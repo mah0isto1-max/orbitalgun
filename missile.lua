@@ -1,6 +1,6 @@
 -- ============================================================================
--- missile.lua v2.2 | Create: Propulsion + Sable
--- BOOST -> TWR-limited CRUISE -> PUSH -> DIVE
+-- missile.lua v2.3 | Create: Propulsion + Sable
+-- BOOST -> level CRUISE -> DROP (paired RCS) -> PUSH -> DIVE
 -- Vertical main engines and lateral, axis-aligned RCS nozzles.
 --
 -- Usage:
@@ -9,10 +9,14 @@
 --   Press [X] at any time to abort & cut engines.
 -- ============================================================================
 
-local VERSION          = "2.2"
+local VERSION          = "2.3"
 local DEFAULT_CLIMB_H  = 200.0 -- default apogee height above launchY (min Y=145)
 local TERMINAL_STAGE_H = 80.0  -- m above groundY: staging shelf so dive hits at ~38-45 m/s (~1.0 blk/substep)
-local SHELF_DIST       = 115.0 -- m horizontal distance where reentry glide levels onto stageY
+local SHELF_DIST       = 115.0 -- legacy single-RCS glide
+local FLIP_HEIGHT      = 108.0 -- height above target for the unpowered turn
+local DROP_RANGE       = 55.0  -- maximum horizontal range for the steep descent
+local NOSE_OFFSET      = 6.0   -- estimated CoM to nose, in blocks (heavy build)
+local IDLE_THROTTLE    = 0.015 -- last nonzero setting before the 10-tick fade
 local CLEAR_HEIGHT     = 10.0  -- m straight vertical liftoff before gravity turn begins
 local MAX_BOOST_TILT   = 66.0  -- deg max gravity-turn pitch during climb
 local MAX_CRUISE_TILT  = 68.0  -- deg max forward tilt during high-speed horizontal transit
@@ -243,10 +247,50 @@ if mainCap <= mass0 * gMag0 or mass0 <= 0 then
   error("Check ship mass and main engines")
 end
 -- A balanced couple can turn during free fall without a lateral impulse.
-local shelfHeight = paired and 108.0 or TERMINAL_STAGE_H
+local shelfHeight = paired and FLIP_HEIGHT or TERMINAL_STAGE_H
 local stageY = math.min(apogeeY, groundY + shelfHeight)
-local descentStartDist = SHELF_DIST + math.max(320.0, (apogeeY-stageY)*1.9)
+local glideRange = SHELF_DIST + math.max(320.0, (apogeeY-stageY)*1.9)
+-- Keep the entire approach at apogeeY. A short, steep descent under
+-- power limits speed before the flip, even from a high cruise altitude.
+local dropHeight = apogeeY - stageY
+local brakeA = clamp(0.75*(mainCap/mass0 - gMag0), 0.5, 0.7*gMag0)
+local dropTime = math.max(math.sqrt(6*dropHeight/brakeA), 1.5*dropHeight/30)
+-- Short or low flights get a proportionally tighter turn.
+local dropRange = math.min(DROP_RANGE, totalDist0*0.25, (apogeeY-groundY)*0.22)
+
+local function travelFactor(seconds)
+  if kDrag < 1e-6 then return seconds end
+  return (1-math.exp(-kDrag*seconds))/kDrag
+end
+
+-- Sable updates velocity before position, twice per Minecraft tick.
+local function fallTime(height, down, gravity)
+  local elapsed = 0
+  while height > 0 and elapsed < 18 do
+    down = down + (gravity-kDrag*down)/40
+    height, elapsed = height-down/40, elapsed+0.025
+  end
+  return elapsed
+end
+
+local flipSpeed = math.min(5, dropHeight/math.max(0.1, dropTime))
+local coastTime = fallTime(stageY-groundY-NOSE_OFFSET, flipSpeed, gMag0) + 0.05
+local entrySpeed = dropRange/travelFactor(dropTime+coastTime)
+
+-- Cubic joining level cruise to the flip with a small downward velocity.
+local function dropReference(elapsed)
+  local u = clamp(elapsed/dropTime, 0, 1)
+  local y = apogeeY - dropHeight*u*u*(3-2*u) + flipSpeed*dropTime*u*u*(1-u)
+  local v = -6*dropHeight*u*(1-u)/dropTime + flipSpeed*u*(2-3*u)
+  local a = -6*dropHeight*(1-2*u)/(dropTime*dropTime) + flipSpeed*(2-6*u)/dropTime
+  return y, v, a, travelFactor(dropTime*(1-u) + coastTime)
+end
+
 logLine("Balanced RCS coast=" .. tostring(paired))
+if paired then
+  logLine(string.format("PROFILE levelY=%.1f dropRange=%.1f dropTime=%.2f entrySpeed=%.2f coastTime=%.2f",
+    apogeeY, dropRange, dropTime, entrySpeed, coastTime))
+end
 logLine(string.format("LAUNCH: (%.1f, %.1f, %.1f) -> TARGET: X=%.1f Z=%.1f groundY=%.1f | APOGEE=%.1f stageY=%.1f | kDrag=%.4f",
   launchX, launchY, launchZ, targetX, targetZ, groundY, apogeeY, stageY, kDrag))
 logLine("================================================================")
@@ -269,7 +313,10 @@ local function solveMissile(fyLoc, txLoc, tzLoc, allowMain)
       n.u = fraction*n.maxT
       rx, rz = rx-n.x*n.u, rz-n.z*n.u
     end
-    for sweep = 1, 12 do
+    -- Keep every engine lit at the low throttle preceding cutoff.
+    -- The RCS banks take the full turn request on that single tick.
+    local sweeps = paired and fraction <= IDLE_THROTTLE + 1e-6 and 0 or 12
+    for sweep = 1, sweeps do
       local changed = false
       for i,a in ipairs(mains) do
         for j = i+1, #mains do
@@ -335,21 +382,6 @@ end
 -- Integrates universal drag (kDrag), vernier dive throttle, attitude lag,
 -- and signed RCS translation during pitchover spin-up & spin-down!
 local function predictPoweredDive(q, pos, vx, vy, vz, upW, wW, mass, gMag, mode, hasDir, dirX, dirZ)
-  if paired then
-    -- Semi-implicit Sable steps, matching the 40 Hz game integration.
-    local y, travel, scale = pos.y, 0, 1
-    for tick = 1, 720 do
-      scale = scale * (1-kDrag/40)
-      vy = vy - (gMag+kDrag*vy)/40
-      local nextY = y + vy/40
-      if nextY <= groundY and vy < 0 then
-        local frac = clamp((groundY-y)*40/vy, 0, 1)
-        travel = travel + scale*frac/40
-        return pos.x+vx*travel, pos.z+vz*travel, (tick-1+frac)/40
-      end
-      travel, y = travel+scale/40, nextY
-    end
-  end
   local px, py, pz = pos.x, pos.y, pos.z
   local pvx, pvy, pvz = vx, vy, vz
   local step = 0.1
@@ -432,7 +464,7 @@ end
 
 -- ---------- Flight State ----------
 local running = true
-local phase = "BOOST" -- "BOOST" -> "CRUISE" -> "PUSH" -> "DIVE"
+local phase = "BOOST"
 local abortReason = "OK"
 
 local function flightLoop()
@@ -441,6 +473,7 @@ local function flightLoop()
   local prevPos = p0
   local vx, vy, vz = 0, 0, 0
   local peakDownSpd = 0.0
+  local dropStart
 
   while running do
     tick = tick + 1
@@ -492,46 +525,45 @@ local function flightLoop()
     local vPerpX = vx - vFwd * dirX
     local vPerpZ = vz - vFwd * dirZ
 
-    -- Predict landing point if pushover begins right now
-    local predPushX, predPushZ = predictPoweredDive(
-      q, pos, vx, vy, vz, upWorld, wWorld, mass, gMag, "PUSH", hasDir, dirX, dirZ
-    )
-    local reachPush = (predPushX - pos.x) * dirX + (predPushZ - pos.z) * dirZ
+    -- For a balanced pair this is a log-only projection of an immediate cut.
+    local reachPush
+    if paired then
+      reachPush = vFwd * travelFactor(fallTime(hAbove-NOSE_OFFSET, -vy, gMag))
+    else
+      local px, pz = predictPoweredDive(
+        q, pos, vx, vy, vz, upWorld, wWorld, mass, gMag, "PUSH", hasDir, dirX, dirZ
+      )
+      reachPush = (px-pos.x)*dirX + (pz-pos.z)*dirZ
+    end
     local predLogReach = reachPush
 
-    local startPush = reachPush >= hDist or hDist <= 24
-    if paired then
-      startPush = reachPush + math.max(0,vFwd)*dt*0.5 >= hDist or hDist < 0.5
-    end
     -- ---------- Phase Transitions ----------
-    if phase == "BOOST" then
-      if hClimb >= 50.0 and startPush then
+    local prevPhase = phase
+    if phase == "BOOST" or phase == "CRUISE" then
+      if paired then
+        if phase == "BOOST" and pos.y >= apogeeY - 2.0 then
+          phase = "CRUISE"
+        elseif phase == "CRUISE" and hDist <= math.max(0.5, dropRange + math.max(0,vFwd)*dt*0.5) then
+          dropStart = now
+          phase = dropTime > 0 and "DROP" or "PUSH"
+        end
+      elseif (phase == "CRUISE" or hClimb >= 50) and (reachPush >= hDist or hDist <= 24) then
         phase = "PUSH"
-        rebuildNozzles(false)
-        logLine(string.format("%04d PHASE -> PUSH (from BOOST pos=%s hDist=%.1f reach=%.1f vFwd=%.1f)",
-          tick, fmtVec(pos), hDist, reachPush, vFwd))
-        flushLog()
-      elseif pos.y >= apogeeY - 10.0 or (hClimb >= 62.0 and hDist <= descentStartDist) then
+      elseif pos.y >= apogeeY - 10 or (hClimb >= 62 and hDist <= glideRange) then
         phase = "CRUISE"
-        logLine(string.format("%04d PHASE -> CRUISE (pos=%s hDist=%.1f vFwd=%.1f)",
-          tick, fmtVec(pos), hDist, vFwd))
-        flushLog()
       end
-    elseif phase == "CRUISE" then
-      if startPush then
-        phase = "PUSH"
+    elseif phase == "DROP" and now-dropStart >= dropTime then
+      phase = "PUSH"
+    elseif phase == "PUSH" and (downDeg <= PUSH_DONE_DEG or (vy < -24 and downDeg <= 32)) then
+      phase = "DIVE"
+    end
+    if phase ~= prevPhase then
+      if phase == "PUSH" then
         rebuildNozzles(false)
-        logLine(string.format("%04d PHASE -> PUSH (pos=%s hDist=%.1f reach=%.1f vFwd=%.1f)",
-          tick, fmtVec(pos), hDist, reachPush, vFwd))
-        flushLog()
       end
-    elseif phase == "PUSH" then
-      if downDeg <= PUSH_DONE_DEG or (vy < -24.0 and downDeg <= 32.0) then
-        phase = "DIVE"
-        logLine(string.format("%04d PHASE -> DIVE! downDeg=%.1f (pos=%s hDist=%.1f vy=%.1f)",
-          tick, downDeg, fmtVec(pos), hDist, vy))
-        flushLog()
-      end
+      logLine(string.format("%04d PHASE -> %s (pos=%s hDist=%.2f vFwd=%.2f vy=%.2f downDeg=%.1f)",
+        tick, phase, fmtVec(pos), hDist, vFwd, vy, downDeg))
+      flushLog()
     end
 
     -- Impact cutoff check during descent (triggers cleanly even at low ~35 m/s roof impact speed!)
@@ -554,46 +586,62 @@ local function flightLoop()
       flipAxis = normalize({ x = dirZ, y = 0, z = -dirX })
     end
 
-    if phase == "BOOST" or phase == "CRUISE" then
-      -- Smooth ICBM altitude profile: hold apogeeY in midcourse, then glide along smooth Hermite S-curve
-      -- down to the selected shelf by SHELF_DIST.
-      local refY
-      if hDist >= descentStartDist then
-        refY = apogeeY
-      else
-        local sFrac = clamp((hDist - SHELF_DIST) / math.max(60.0, descentStartDist - SHELF_DIST), 0.0, 1.0)
-        local smoothS = sFrac * sFrac * (3.0 - 2.0 * sFrac)
-        refY = stageY + (apogeeY - stageY) * smoothS
-      end
-      if phase == "BOOST" and totalDist0 < 260.0 then
-        refY = math.min(refY, stageY + math.max(8.0, totalDist0 * 0.15))
+    if phase == "BOOST" or phase == "CRUISE" or phase == "DROP" then
+      local refY = apogeeY
+      if not paired then
+        local s = clamp((hDist-SHELF_DIST)/(glideRange-SHELF_DIST), 0, 1)
+        refY = stageY + dropHeight*s*s*(3-2*s)
+        if phase == "BOOST" and totalDist0 < 260 then
+          refY = math.min(refY, stageY + math.max(8, totalDist0*0.15))
+        end
       end
 
-      -- Zero-overshoot square-root vertical velocity profile with drag feedforward
-      local errY = refY - pos.y
-      local desVy
-      if errY >= 0.0 then
-        desVy = math.min(MAX_CLIMB_SPEED, math.sqrt(2.0 * 5.8 * errY), errY * 0.85)
+      local ay, travel
+      if phase == "DROP" then
+        local vRef, aRef
+        refY, vRef, aRef, travel = dropReference(now-dropStart)
+        ay = aRef + kDrag*vy + 1.5*(refY-pos.y) + 2*(vRef-vy)
       else
-        desVy = math.max(-34.0, -math.sqrt(2.0 * 5.5 * (-errY)), errY * 0.85)
+        -- Slow the climb near the commanded altitude.
+        local errY = refY - pos.y
+        local desVy
+        if errY >= 0 then
+          desVy = math.min(MAX_CLIMB_SPEED, math.sqrt(2*5.8*errY), errY*0.85)
+        else
+          desVy = math.max(-34, -math.sqrt(-2*5.5*errY), errY*0.85)
+        end
+        ay = clamp((desVy-vy)*2 + kDrag*vy, -gMag*0.75, mainCap/mass-gMag)
       end
-      local ay = clamp((desVy - vy) * 2.0 + kDrag * vy, -gMag * 0.75, (mainCap / mass) - gMag)
 
       local ax, az = 0.0, 0.0
-      if hClimb > CLEAR_HEIGHT then
+      if hClimb > CLEAR_HEIGHT or phase == "DROP" then
         local boostTilt, cruiseTilt, vCruiseMax = limits(mass, gMag)
         local turnSpan = math.min(165.0, math.max(45.0, (apogeeY - launchY) * 0.75))
         local tiltRamp = clamp((hClimb - CLEAR_HEIGHT) / turnSpan, 0.0, 1.0)
         local maxTiltDeg = (phase == "BOOST") and (boostTilt * tiltRamp) or cruiseTilt
 
-        -- Exact analytic Sable drag coast curve dv/dx = -kDrag:
-        -- Cruises at the TWR cap, then coasts smoothly via air drag to ~10 m/s at hDist=90m with ZERO backward tilt!
-        local dragCoastSpd = 10.0 + (kDrag * 0.88) * math.max(0.0, hDist - 90.0)
-        local desFwd = math.min(vCruiseMax, dragCoastSpd, math.max(9.0, hDist * 0.35)) * tiltRamp
-
-        local aFwd = math.max(0.0, (desFwd - vFwd) * 1.8 + kDrag * vFwd)
-        ax = dirX * aFwd - vPerpX * 2.2
-        az = dirZ * aFwd - vPerpZ * 2.2
+        if phase == "DROP" then
+          ax, az = 0.65*(errX/travel-vx), 0.65*(errZ/travel-vz)
+        elseif paired then
+          -- Match the speed needed at the turn. Along a drag-only coast,
+          -- each remaining block adds kDrag to the current speed.
+          local coastSpeed = entrySpeed + kDrag*math.max(0,hDist-dropRange)
+          local desFwd = math.min(vCruiseMax,coastSpeed)*tiltRamp
+          local aFwd = 0.7*(desFwd-vFwd)
+          if coastSpeed > vCruiseMax then aFwd = aFwd + kDrag*vFwd end
+          ax, az = dirX*aFwd - 0.7*vPerpX, dirZ*aFwd - 0.7*vPerpZ
+          if phase == "BOOST" then
+            -- Leave room for a gradual turn instead of climbing at full
+            -- throttle until the vertical speed limiter suddenly kicks in.
+            local lean = math.min(22,maxTiltDeg)
+            ay = math.min(ay, (mainCap/mass)*math.cos(math.rad(lean))-gMag)
+          end
+        else
+          local dragCoastSpd = 10 + kDrag*0.88*math.max(0,hDist-90)
+          local desFwd = math.min(vCruiseMax,dragCoastSpd, math.max(9,hDist*0.35))*tiltRamp
+          local aFwd = math.max(0, (desFwd-vFwd)*1.8+kDrag*vFwd)
+          ax, az = dirX*aFwd - 2.2*vPerpX, dirZ*aFwd - 2.2*vPerpZ
+        end
 
         local reqY = math.max(2.5, gMag + ay)
         local maxHorizA = math.min(reqY * math.tan(math.rad(maxTiltDeg)),
@@ -607,12 +655,18 @@ local function flightLoop()
 
       local thrustVec = { x = ax, y = math.max(2.5, gMag + ay), z = az }
       desiredUp = normalize(thrustVec)
-      local fMag = mass * math.sqrt(thrustVec.x^2 + thrustVec.y^2 + thrustVec.z^2)
-      local align = math.max(0.0, dot(upWorld, desiredUp))
-      fyLoc = clamp(fMag * align, 0.0, mainCap)
+      if paired then
+        -- Hold vertical thrust as the body tilts into and out of cruise.
+        fyLoc = clamp(mass*thrustVec.y/math.max(0.4,upWorld.y),0,mainCap)
+      else
+        local fMag = mass * math.sqrt(dot(thrustVec, thrustVec))
+        fyLoc = clamp(fMag * dot(upWorld, desiredUp), 0.0, mainCap)
+      end
 
     elseif paired then
       desiredUp = {x=0,y=-1,z=0}
+      -- Propulsion fades the last nonzero throttle over ten game ticks.
+      if prevPhase ~= phase and phase == "PUSH" then fyLoc = mainCap*IDLE_THROTTLE end
     elseif phase == "PUSH" then
       local predMode = (upWorld.y < -0.45) and "DIVE" or "PUSH"
       local px, pz, tRem = predictPoweredDive(
@@ -710,11 +764,17 @@ local function flightLoop()
 
     local torqueW
     if paired and (phase == "PUSH" or phase == "DIVE") then
+      -- A nearly vertical rocket has no well-defined shortest turn axis.
+      if downDeg > 175 and hasDir then
+        attErrW = {x=flipAxis.x*attRad,y=0,z=flipAxis.z*attRad}
+      end
       local axis = quatRotateInv(q,normalize(attErrW))
       local brake = authority(-axis.x,-axis.z)/iTiltRef
-      local rate = math.min(1.5, attRad*4, math.sqrt(1.75*brake*attRad))
+      local lag = 0.15 + 0.5*dt
+      local stopRate = math.sqrt(2*brake*attRad + (brake*lag)^2) - brake*lag
+      local rate = math.min(1.5, attRad*3, stopRate)
       local gain = rate/math.max(attRad,1e-6)
-      local k = iTiltRef*math.min(10, 1/dt)
+      local k = iTiltRef*math.min(5.5, 0.7/dt)
       torqueW = {
         x=k*(attErrW.x*gain-wPerp.x),
         y=k*(attErrW.y*gain-wPerp.y),
