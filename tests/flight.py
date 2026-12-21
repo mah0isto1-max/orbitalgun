@@ -5,6 +5,7 @@
 """Run with uv run tests/flight.py. Simulates the Lua program, not block collisions."""
 
 import math
+import re
 from pathlib import Path
 import numpy as np
 from lupa.lua52 import LuaRuntime
@@ -30,21 +31,28 @@ def rotation(q):
     ])
 
 
-def flight(distance, peak, heading, interval=.10, lag=.05):
+def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
+           target_y=None, legacy=False, interactive=False):
     lua = LuaRuntime()
     api = lua.globals()
     log = []
-    position = np.array([0., -55., 0.])
-    goal = np.array([distance * math.cos(heading), -55., distance * math.sin(heading)])
+    pad = np.array([3029.5, pad_y, 1307.])
+    position = pad.copy() if not move else np.array([-200., 410., 300.])
+    goal = pad + [distance * math.cos(heading), 0, distance * math.sin(heading)]
+    if target_y is not None:
+        goal[1] = target_y
     velocity, spin = np.zeros(3), np.zeros(3)
     q = np.array([0., 0., 0., 1.])
     previous = np.zeros(12)
     spool, last = np.zeros(4), np.zeros(4)
     inverse = np.linalg.inv(INERTIA)
     elapsed = 0.
-    top = position[1]
+    top = pad_y
     impact = None
     max_slip = 0.
+    history = []
+    held_ticks = 5 if move else 0
+    released_at = interval * held_ticks
 
     def vec(v):
         return lua.table(x=float(v[0]), y=float(v[1]), z=float(v[2]))
@@ -61,6 +69,15 @@ def flight(distance, peak, heading, interval=.10, lag=.05):
         assert np.all((thrust >= -1e-6) & (thrust <= CAP + 1e-6))
         for a, b in [(4, 5), (6, 7), (8, 9), (10, 11)]:
             assert min(thrust[a], thrust[b]) < 1e-6
+        # Paired RCS may rotate the ship but must never push it sideways.
+        assert np.max(np.abs(thrust[4:] @ DIRECTION[4:])) < 1e-8
+        history.append((position.copy(), thrust))
+        if len(history) <= held_ticks:
+            # Move the assembled ship again after the first engine commands.
+            if len(history) == 3:
+                position[:] = pad
+            elapsed += interval
+            return
         for i in range(round(interval * 40)):
             assert elapsed < 220, "Flight timed out"
             f = (previous if i < round(lag * 40) else thrust).copy()
@@ -70,6 +87,8 @@ def flight(distance, peak, heading, interval=.10, lag=.05):
                 spool = np.clip(spool + np.where(on, .1, -.1), 0, 1)
                 last = np.where(on, f[:4], last)
             f[:4] = spool * last
+            if velocity[1] < 0 and elapsed > released_at + 1:
+                assert np.max(f[:4]) < 1e-6, "Residual main thrust during descent"
             spin[:] += (inverse @ (f @ TORQUE - np.cross(spin, INERTIA @ spin))) / 40
             x, y, z = spin / 80
             q[:] += np.array([[0,z,-y,x], [-z,0,x,y], [y,-x,0,z], [-x,-y,-z,0]]) @ q
@@ -78,15 +97,18 @@ def flight(distance, peak, heading, interval=.10, lag=.05):
             velocity[:] += (body @ (f @ DIRECTION) / 83 - .09 * velocity - [0,11,0]) / 40
             position[:] += velocity / 40
             elapsed += .025
-            if position[1] < -55 and elapsed < 1:
-                position[1], velocity[1] = -55, 0
+            if position[1] < pad_y and elapsed < released_at + 1:
+                position[1], velocity[1] = pad_y, 0
+            if position[1] < 400 and velocity[1] >= 0:
+                assert np.linalg.norm((position - pad)[::2]) < 1e-6
+                assert body[1, 1] > .999999
             top = max(top, position[1])
             speed = np.linalg.norm(velocity)
             if speed > 2:
                 slip = math.acos(np.clip(body[:,1] @ velocity / speed, -1, 1))
                 max_slip = max(max_slip, math.degrees(slip))
             nose = position + 6.3 * body[:,1]
-            if elapsed > 2 and nose[1] <= goal[1] and velocity[1] < 0:
+            if elapsed > released_at + 2 and nose[1] <= goal[1] and velocity[1] < 0:
                 impact = math.hypot(*(nose - goal)[::2])
                 velocity[1] = 0
                 break
@@ -113,23 +135,55 @@ def flight(distance, peak, heading, interval=.10, lag=.05):
         os.getComputerID=function() return 5 end
         parallel={waitForAny=function(f) f() end}
     """)
-    lua.execute(PROGRAM, float(goal[0]), float(goal[2]), peak, float(goal[1]))
+    args = [float(goal[0]), float(goal[2])]
+    if interactive:
+        answers = iter([str(v) for v in args] + ["" if target_y is None else str(target_y)])
+        def read():
+            position[:] = [900., 455., -200.]
+            return next(answers)
+        api.read = read
+        api.write = lambda _: None
+        lua.execute(PROGRAM)
+        assert next(answers, None) is None
+    else:
+        if legacy:
+            args.append(200)
+            if target_y is not None:
+                args.append(target_y)
+        elif target_y is not None:
+            args.append(f"y={target_y}")
+        lua.execute(PROGRAM, *args)
     assert "ok=true" in log[-1] and "IMPACT!" in log[-1], log[-1]
-    assert any("PROFILE ARC" in line for line in log)
-    assert abs(top - peak) < 6, top
+    launch, = [line for line in log if line.startswith("LAUNCH:")]
+    assert f"({pad[0]:.2f}, {pad_y:.2f}, {pad[2]:.2f})" in launch, launch
+    assert f"groundY={goal[1]:.2f} | APOGEE=1300" in launch, launch
+    rows = [line.split()[2] for line in log if re.match(r"^\d+ [0-9.]+ ", line)]
+    assert len(rows) == len(history)
+    phases = []
+    for phase, (pos, thrust) in zip(rows, history):
+        if not phases or phase != phases[-1]:
+            phases.append(phase)
+        if phase == "BOOST":
+            assert pos[1] >= 400
+        if phase in ("COAST", "DIVE"):
+            assert np.all(thrust[:4] == 0)
+    assert phases == ["VERTICAL", "BOOST", "COAST", "DIVE"], phases
+    assert abs(top - 1300) < 1, top
     assert impact is not None and impact < 2, impact
     assert max_slip < 90, max_slip
-    if distance == 452 and peak == 1000:
-        assert max_slip < 15 and elapsed < 50
-        assert any("PHASE -> COAST" in line for line in log)
-    print(f"{distance:4} blocks, Y={peak}: peak {top:.1f}, max slip {max_slip:.1f} deg, "
+    if distance == 452:
+        assert max_slip < 15 and elapsed < 52
+    print(f"{distance:6.1f} blocks, lag {lag:.2f}s, peak {top:.2f}, max slip {max_slip:.1f} deg, "
           f"nose offset {impact:.2f}, time {elapsed:.1f}s")
+    return log
 
 
 if __name__ == "__main__":
-    flight(452, 1000, 1.249)
-    flight(452, 1000, 1.249, lag=.10)
-    flight(695, 200, -1.557)
-    flight(100, 1000, .42)
-    flight(1925, 200, 2.7)
-    flight(8000, 40, -3.2, interval=.15)
+    flight(452, 1.249)
+    flight(452, 1.249, lag=.10, legacy=True)
+    flight(695, -1.557, target_y=70, move=True, pad_y=90)
+    flight(100, .42, legacy=True, target_y=-35)
+    flight(math.hypot(1109.5, 674), math.atan2(-674, -1109.5), lag=.10,
+           pad_y=-55.3, move=True, interactive=True)
+    flight(1925, 2.7)
+    flight(8000, -3.2, interval=.15)
