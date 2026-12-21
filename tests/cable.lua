@@ -2,18 +2,14 @@
 local program, mode, x, z, y = ...
 local queue, inputs = {}, {x,z,y,x,z,y}
 local function machine(id)
-  local row, timer, open = 1, 0, id == 9
+  local timer, open = 0, id == 9
   local env = setmetatable({}, {__index=_G})
   env.os = setmetatable({
     getComputerID=function() return id end, epoch=function() return 123456 end,
     pullEvent=coroutine.yield, cancelTimer=noop,
     startTimer=function() timer=timer+1 return timer end
   }, {__index=os})
-  env.keys={x=1,e=2,r=3,l=4}
-  env.term={clear=noop, clearLine=noop, setCursorPos=function(_,r) row=r end,
-    getCursorPos=function() return 1,row end, getBackgroundColor=noop,
-    isColor=function() return false end}
-  env.print=function(s) row=row+1 env.last=s end
+  env.term=mode=="cee" and screen(35,13,false) or screen(51,19,true)
   env.write=noop
   env.read=function() return assert(table.remove(inputs,1)) end
   if id == 9 then env.ship,env.thrusters=false,false end
@@ -53,11 +49,18 @@ end
 
 local rocket,ground=machine(5),machine(9)
 local transport=mode=="modem" and mode or nil
-assert(not rocket.step("receive","9",transport))
+if mode=="cee" then
+  assert(not rocket.step())
+  assert(not rocket.step("mouse_click",1,5,assert(rocket.term.find("GROUND LINK"))))
+else
+  assert(not rocket.step("receive","9",transport))
+end
+assert(rocket.term.find("WAITING FOR GROUND"))
 assert(not ground.step("ground","5",transport))
 -- Drop PREP, then retry. No button may send START before READY.
 table.remove(queue,1)
 assert(not ground.timeout())
+assert(not ground.term.find("LAUNCH"))
 assert(not ground.step("key",ground.keys.l,false) and #queue==0)
 assert(not ground.step("key",ground.keys.r))
 local bad={table.unpack(queue[1])}
@@ -69,7 +72,8 @@ stale[#stale]=stale[#stale]:gsub("5|9|READY","9|5|START")
 assert(stale[#stale]:find("9|5|START"))
 if mode=="cee" then stale[3]=9 end
 assert(not ground.deliver())
-assert(not ground.step("key",ground.keys.e))
+local actions=assert(ground.term.find("[E] Edit"))
+assert(not ground.step("mouse_click",1,mode=="cee" and 4 or 12,actions))
 assert(not rocket.deliver()) -- CANCEL
 assert(not rocket.step(table.unpack(stale)) and #queue==1)
 assert(not rocket.deliver()) -- new PREP
@@ -81,7 +85,7 @@ assert(not ground.step("mouse_click",1,2,6) and #queue==0)
 if mode=="cee" then
   assert(not ground.step("cee_button","event"))
 else
-  assert(not ground.step("mouse_click",1,2,7))
+  assert(not ground.step("mouse_click",1,15,assert(ground.term.find("LAUNCH"))))
 end
 assert(rocket.deliver()) -- finishes simulated flight without further messages
-assert(ground.deliver() and ground.last:find("Command accepted") and #queue==0)
+assert(ground.deliver() and ground.term.find("Command accepted") and #queue==0)

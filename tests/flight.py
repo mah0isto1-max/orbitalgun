@@ -185,7 +185,26 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
     api.os.clock = lambda: elapsed
     lua.execute("""
         function noop() end
-        term={clear=noop,setCursorPos=noop}
+        colors={black=1,white=2,gray=3,cyan=4,blue=5,red=6,orange=7,yellow=8,lime=9,lightGray=10}
+        keys={x=1,e=2,r=3,l=4}
+        function screen(w,h,color)
+            local x,y,fg,bg
+            local t={getSize=function() return w,h end,isColor=function() return color end,
+                clear=function() end,setCursorPos=function(a,b) x,y=a,b end,
+                setBackgroundColor=function(c) bg=c end,setTextColor=function(c) fg=c end}
+            function t.clear() t.rows={} end
+            function t.write(s)
+                assert(x>=1 and y>=1 and y<=h and x+#s-1<=w,s)
+                assert(fg and bg and fg~=bg)
+                if not color then assert(fg+bg==3) end
+                t.rows[y]=s
+            end
+            function t.find(s)
+                for i,v in pairs(t.rows) do if v:find(s,1,true) then return i end end
+            end
+            return t
+        end
+        term=screen(51,19,true)
         print=noop
         textutils={serialize=function() return "" end}
         fs={exists=function() return false end,
@@ -204,7 +223,21 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
         lua.execute(harness, PROGRAM, cable, *map(str, args), "" if target_y is None else str(target_y))
         assert "CABLE command accepted from PC #9" in log
     elif interactive:
-        answers = iter([str(v) for v in args] + ["" if target_y is None else str(target_y)])
+        fields = [str(v) for v in args] + ["" if target_y is None else str(target_y)]
+        answers = iter(["bad"] + fields + fields)
+        lua.execute("""
+            local step=0
+            function os.pullEvent()
+                step=step+1
+                if step==1 then
+                    assert(term.find("ONBOARD") and term.find("GROUND LINK"))
+                    return "char","1"
+                end
+                assert(term.find("LAUNCH"))
+                if step==2 then return "char","e" end
+                return "key",keys.l,false
+            end
+        """)
         def read():
             position[:] = [900., 455., -200.]
             return next(answers)

@@ -1,5 +1,5 @@
 -- ============================================================================
--- missile.lua v2.8 | Create: Propulsion + Sable
+-- missile.lua v2.9 | Create: Propulsion + Sable
 -- VERTICAL -> BOOST -> COAST -> DIVE. All Y values are world coordinates.
 -- Usage: missile <targetX> <targetZ> [y=<targetY>] or run with no arguments.
 -- Cable: missile ground <rocketID> [modem] | missile receive [groundID] [modem]
@@ -10,7 +10,7 @@
 -- Press X at any time to abort and release the engines and signal.
 -- ============================================================================
 
-local VERSION = "2.8"
+local VERSION = "2.9"
 local TURN_Y = 400
 local APOGEE_Y = 1300
 local FUZE_PIN = 1
@@ -76,15 +76,150 @@ local function computeAttError(curVec, desVec, fallbackAxis)
   end
 end
 
--- ---------- Local console and preflight cable ----------
-local function readTarget()
-  write("Target X: ")
-  local x = tonumber(read())
-  write("Target Z: ")
-  local z = tonumber(read())
-  write("Target Y [launch Y]: ")
-  local y = read()
-  return x,z,y
+-- ---------- Terminal layout (CraftOS uses single-byte characters) ----------
+local ui = {}
+local C = colors
+function ui.ink(fg,bg)
+  bg = bg or C.black
+  if not term.isColor() then
+    bg = bg == C.black and C.black or C.white
+    fg = bg == C.black and C.white or C.black
+  end
+  term.setBackgroundColor(bg)
+  term.setTextColor(fg)
+end
+
+function ui.line(row,text,fg,bg,center)
+  local n = ui.width
+  text = text:sub(1,n)
+  local pad = center and math.floor((n-#text)/2) or 0
+  ui.ink(fg or C.white,bg)
+  term.setCursorPos(ui.left,ui.top+row)
+  term.write(string.rep(" ",pad)..text..string.rep(" ",n-pad-#text))
+  ui.ink(C.white)
+end
+
+function ui.page(title,tag)
+  local w,h = term.getSize()
+  ui.width = math.min(41,w-2)
+  ui.left = math.floor((w-ui.width)/2)+1
+  ui.top = math.max(1,math.floor((h-13)/2)+1)
+  ui.ink(C.white)
+  term.clear()
+  ui.line(0," "..title..string.rep(" ",math.max(1,ui.width-#title-#tag-2))..tag.." ",C.black,C.cyan)
+end
+
+function ui.hit(row,ev,a,b,c)
+  return ev=="mouse_click" and a==1 and c==ui.top+row and b>=ui.left and b<ui.left+ui.width
+end
+
+function ui.field(row,label,value)
+  local v = tostring(value)
+  ui.line(row," "..label..string.rep(" ",math.max(1,ui.width-#label-#v-3))..v.." ",C.white,C.gray)
+end
+
+function ui.target(x,z,y)
+  ui.field(4,"X",x)
+  ui.field(6,"Z",z)
+  ui.field(8,"Y",y=="" and "Launch height" or y)
+end
+
+function ui.finish(message,fg)
+  ui.line(2,"GROUND LINK",C.lightGray,nil,true)
+  ui.line(10,message,fg,nil,true)
+  term.setCursorPos(1,select(2,term.getSize()))
+end
+
+function ui.exit()
+  ui.ink(C.white)
+  term.clear()
+  term.setCursorPos(1,1)
+end
+
+function ui.mode()
+  ui.page("ORBITAL","PC #"..os.getComputerID())
+  ui.line(2,"CONTROL MODE",C.lightGray,nil,true)
+  ui.line(4,"  1    ONBOARD",C.white,C.blue)
+  ui.line(5,"       Enter coordinates here",C.lightGray)
+  ui.line(8,"  2    GROUND LINK",C.white,C.blue)
+  ui.line(9,"       Receive from ground",C.lightGray)
+  ui.line(12,"[X] Exit",C.lightGray,nil,true)
+  while true do
+    local ev,a,b,c = os.pullEvent()
+    if (ev=="char" and a=="1") or ui.hit(4,ev,a,b,c) then return "local" end
+    if (ev=="char" and a=="2") or ui.hit(8,ev,a,b,c) then return "receive" end
+    if (ev=="key" and a==keys.x) or ui.hit(12,ev,a,b,c) then return end
+  end
+end
+
+local function readTarget(title,tag)
+  ui.page(title,tag)
+  ui.line(2,"TARGET COORDINATES",C.lightGray,nil,true)
+  ui.line(12,"Blank Y = launch Y  /  X quit",C.lightGray,nil,true)
+  local function input(row,label)
+    while true do
+      ui.line(row," "..label.."   ",C.black,C.white)
+      ui.ink(C.black,C.white)
+      term.setCursorPos(ui.left+5,ui.top+row)
+      local raw = read()
+      ui.ink(C.white)
+      if not raw or raw:lower()=="x" then return end
+      local n = tonumber(raw)
+      if (label=="Y" and raw=="") or (finite(n) and #raw<=ui.width-6 and (label~="Y" or n<APOGEE_Y)) then
+        ui.field(row,label,raw=="" and "Launch height" or n)
+        ui.line(10,"")
+        return raw
+      end
+      ui.line(10,#raw>ui.width-6 and "Value too long" or
+        (label=="Y" and "Y must be below "..APOGEE_Y or "Enter a number"),C.orange,nil,true)
+    end
+  end
+  for i,label in ipairs({"X","Z","Y"}) do ui.field(2+i*2,label,"-") end
+  local x = input(4,"X")
+  local z = x and input(6,"Z")
+  local y = z and input(8,"Y")
+  if y then return tonumber(x),tonumber(z),y end
+end
+
+function ui.review(title,tag,x,z,y,status,ready,footer)
+  ui.page(title,tag)
+  ui.line(2,status,ready and C.lime or C.yellow,nil,true)
+  ui.target(x,z,y)
+  if ready then ui.line(10,"[L]  LAUNCH",C.white,C.red,true) end
+  ui.line(12,footer,C.lightGray,nil,true)
+end
+
+function ui.launch(ev,a,b,c)
+  return (ev=="key" and a==keys.l and not b) or ui.hit(10,ev,a,b,c)
+      or (ev=="cee_button" and a=="event")
+end
+
+function ui.action(footer,ev,a,b,c)
+  if ev=="char" and a:lower()=="e" then return "E" end
+  if ev=="key" and a==keys.x then return "X" end
+  if ev=="key" and a==keys.r then return "R" end
+  if ui.hit(12,ev,a,b,c) then
+    local col = b-ui.left-math.floor((ui.width-#footer)/2)+1
+    for start,key,label in footer:gmatch("()%[(%u)%] (%a+)") do
+      if col>=start and col<start+4+#label then return key end
+    end
+  end
+end
+
+function ui.onboard()
+  local footer = "[E] Edit    [X] Exit"
+  while true do
+    local x,z,y = readTarget("ONBOARD","LOCAL")
+    if not x then return end
+    ui.review("ONBOARD","LOCAL",x,z,y,"CHECK TARGET",true,footer)
+    while true do
+      local ev,a,b,c = os.pullEvent()
+      if ui.launch(ev,a,b,c) then return x,z,y end
+      local action = ui.action(footer,ev,a,b,c)
+      if action=="X" then return end
+      if action=="E" then break end
+    end
+  end
 end
 
 local function validTarget(x,z,y)
@@ -152,10 +287,9 @@ local function cableConsole(args)
   end
 
   local function header()
-    term.clear()
-    term.setCursorPos(1,1)
-    print((ground and "GROUND" or "RECEIVER") .. " v" .. VERSION .. "  PC #" .. id)
-    print(modem and ("Wired modem / " .. side) or "CEE data / Signal 2")
+    ui.page("GROUND LINK","PC #"..id)
+    ui.line(2,modem and ("Wired modem / "..side) or "CEE  /  Signal 2",C.lightGray,nil,true)
+    ui.line(12,"[X] Exit",C.lightGray,nil,true)
   end
 
   local function receiver()
@@ -163,13 +297,13 @@ local function cableConsole(args)
     local function idle()
       pending = nil
       header()
-      print("Waiting for ground " .. (peer and ("#" .. peer) or "station"))
-      print("[X] Exit")
+      ui.line(6,"WAITING FOR GROUND",C.yellow,nil,true)
+      if peer then ui.line(8,"Ground PC #"..peer,C.lightGray,nil,true) end
     end
     idle()
     while true do
       local ev,a,b,c,d = os.pullEvent()
-      if ev == "key" and a == keys.x then return end
+      if (ev=="key" and a==keys.x) or ui.hit(12,ev,a,b,c) then return end
       if pending and os.clock() >= pending.expires then idle() end
       local kind,from,req,data = packet(ev,a,b,c,d)
       if kind == "PREP" and (not pending or from == pending.from) then
@@ -183,9 +317,8 @@ local function cableConsole(args)
           pending = {from=from,req=req,key=token(),expires=os.clock()+60,x=x,z=z,y=y}
           os.startTimer(60)
           header()
-          print("Ground #" .. from .. " / waiting for LAUNCH")
-          print("X " .. x .. "  Z " .. z .. "  Y " .. (y == "" and "pad" or y))
-          print("[X] Exit")
+          ui.target(x,z,y)
+          ui.line(10,"Ready  /  Ground #"..from,C.lime,nil,true)
           if not send(from,"READY",req,pending.key) then idle() end
         end
       elseif pending and from == pending.from and req == pending.req and data == pending.key then
@@ -221,19 +354,17 @@ local function cableConsole(args)
 
   local function station()
     local x,z,y
+    local tag = "PC #"..peer
+    local footer = "[E] Edit   [R] Retry   [X] Exit"
+    local function review(status,ready)
+      ui.review("GROUND",tag,x,z,y,status,ready,footer)
+    end
     while true do
-      header()
-      print("Rocket #" .. peer)
       if not x then
-        repeat
-          x,z,y = readTarget()
-          if not validTarget(x,z,y) then print("Invalid coordinates. Y must be below 1300.") end
-        until validTarget(x,z,y)
+        x,z,y = readTarget("GROUND",tag)
+        if not x then return ui.exit() end
       end
-      header()
-      print("Rocket #" .. peer)
-      print("X " .. x .. "  Z " .. z .. "  Y " .. (y == "" and "pad" or y))
-      print("Checking cable...")
+      review("Checking link...")
       local req = token()
       local key,err
       if send(peer,"PREP",req,table.concat({x,z,y},"|")) then
@@ -241,45 +372,28 @@ local function cableConsole(args)
       else
         err = "No receiver on cable"
       end
-      local button = "[ L: LAUNCH ]"
-      local timer,buttonRow
-      if key then
-        print("READY / 60 s")
-        buttonRow = select(2,term.getCursorPos())
-        local bg = term.getBackgroundColor()
-        if term.isColor() then term.setBackgroundColor(colors.red) end
-        print(button)
-        if term.isColor() then term.setBackgroundColor(bg) end
-        timer = os.startTimer(60)
-      else
-        print(err)
-      end
-      print("[R] Retry  [E] Edit  [X] Exit")
+      review(key and "READY  /  60 s" or err,key)
+      local timer = key and os.startTimer(60)
       while true do
         local ev,a,b,c = os.pullEvent()
-        if timer and ev == "timer" and a == timer then
+        local action = ui.action(footer,ev,a,b,c)
+        if timer and ev=="timer" and a==timer then
           key,timer = nil,nil
-          term.setCursorPos(1,buttonRow-1)
-          term.clearLine()
-          print("Expired. Press R.")
-          term.clearLine()
-        elseif ev == "key" and (a == keys.x or a == keys.e or a == keys.r) then
+          review("Expired  /  R to retry")
+        elseif action then
           if timer then os.cancelTimer(timer) end
           if key then send(peer,"CANCEL",req,key) end
-          if a == keys.x then return end
-          if a == keys.e then x = nil end
+          if action=="X" then return ui.exit() end
+          if action=="E" then x = nil end
           break
-        elseif key and ((ev == "key" and a == keys.l and not b)
-            or (ev == "mouse_click" and a == 1 and b >= 1 and b <= #button and c == buttonRow)
-            or (ev == "cee_button" and a == "event")) then
+        elseif key and ui.launch(ev,a,b,c) then
           os.cancelTimer(timer)
-          header()
-          print("Rocket #" .. peer)
+          ui.review("GROUND",tag,x,z,y,"Sending command...",false,"")
           if not send(peer,"START",req,key) then
-            print("Cable send failed. Check rocket.")
+            ui.finish("Send failed. Check onboard PC.",C.orange)
           else
             local ack,why = answer(req,"ACK",key)
-            print(ack and "Command accepted. Flight is local." or ("Unconfirmed: " .. why))
+            ui.finish(ack and "Command accepted" or ("Unconfirmed: "..why),ack and C.lime or C.orange)
           end
           return
         end
@@ -299,9 +413,14 @@ if not ship or not thrusters then
   error("Missing ship or thrusters API (Create: Propulsion).")
 end
 local groundID
+if #args==0 then
+  local mode = ui.mode()
+  if not mode then return ui.exit() end
+  if mode=="receive" then args[1]=mode end
+end
 if args[1] == "receive" then
   args,groundID = cableConsole(args)
-  if not args then return end
+  if not args then return ui.exit() end
 end
 if not ship.isOnShip() then error("Assemble the ship first.") end
 pcall(thrusters.release)
@@ -309,11 +428,8 @@ pcall(thrusters.release)
 local targetX, targetZ = tonumber(args[1]), tonumber(args[2])
 local targetYArg
 if #args == 0 then
-  term.clear()
-  term.setCursorPos(1,1)
-  print("=== MISSILE v" .. VERSION .. " ===")
-  print(string.format("Vertical to Y=%d | Peak Y=%d", TURN_Y, APOGEE_Y))
-  targetX,targetZ,targetYArg = readTarget()
+  targetX,targetZ,targetYArg = ui.onboard()
+  if not targetX then return ui.exit() end
 elseif args[3] and tonumber(args[3]) then
   targetYArg = args[4]
   print("Ignoring legacy apogee. Fixed peak Y=" .. APOGEE_Y)
@@ -1002,25 +1118,24 @@ local function flightLoop()
     end
 
     if tick % 5 == 0 then
-      local hSpdNow = math.sqrt(vx*vx + vz*vz)
-      term.clear()
-      term.setCursorPos(1, 1)
-      print("=== ICBM v" .. VERSION .. " [" .. phase .. "] ===")
-      print(string.format("Pos : %.1f, %.1f, %.1f", pos.x, pos.y, pos.z))
-      print(string.format("Goal: %.1f, %.1f (%.1fm)", targetX, targetZ, hDist))
-      print(string.format("HSpd: %.1f | Vy: %+.1f m/s", hSpdNow, vy))
-      print(string.format("Slip: %.1f deg | M:%.0f R:%.0f", slip, mSum, rSum))
-      print(string.format("CEE %d: %s | Y+%d", FUZE_PIN, wire.status, BURST_HEIGHT))
-      if not logFile then print("Log unavailable") end
-      print("[X] ABORT")
+      if not ui.inFlight then
+        ui.page("FLIGHT",groundID and "GROUND" or "ONBOARD")
+        ui.line(12,"[X] Abort",C.orange,nil,true)
+        ui.inFlight = true
+      end
+      ui.line(2,phase,C.cyan,nil,true)
+      ui.field(4,"Altitude",string.format("%.1f",pos.y))
+      ui.field(6,"Distance XZ",string.format("%.1f",hDist))
+      ui.field(8,"Vertical speed",string.format("%+.1f /s",vy))
+      ui.line(10,logFile and ("Signal 1  /  "..wire.status) or "Log unavailable",C.lightGray,nil,true)
     end
   end
 end
 
 local function keyLoop()
   while running do
-    local _, key = os.pullEvent("key")
-    if key == keys.x then
+    local ev,a,b,c = os.pullEvent()
+    if (ev=="key" and a==keys.x) or (ui.inFlight and ui.action("[X] Abort",ev,a,b,c)=="X") then
       abortReason = "USER ABORT"
       running = false
       break
@@ -1038,8 +1153,7 @@ logLine(string.format("=== MISSILE END ok=%s err=%s reason=%s ===", tostring(okR
 flushLog()
 closeLog()
 
-term.clear()
-term.setCursorPos(1, 1)
-print("=== MISSILE STOPPED ===")
-print("Reason: " .. abortReason)
-if not okRun then print("Error: " .. tostring(errRun)) end
+ui.page("FLIGHT","STOPPED")
+ui.line(5,abortReason,C.white,nil,true)
+if not okRun then printError(tostring(errRun)) end
+term.setCursorPos(1,select(2,term.getSize()))
