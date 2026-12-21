@@ -1,15 +1,21 @@
 -- ============================================================================
--- missile.lua v2.5 | Create: Propulsion + Sable
+-- missile.lua v2.6 | Create: Propulsion + Sable
 -- VERTICAL -> BOOST -> COAST -> DIVE. All Y values are world coordinates.
 -- Usage: missile <targetX> <targetZ> [y=<targetY>] or run with no arguments.
 -- Old calls with a numeric third argument still mean X Z apogee [targetY].
 -- The apogee argument is ignored, so no old script can change the ground Y.
--- Press X at any time to abort and release the engines.
+-- Optional CBC Wired Fuze: dedicate CEE Signal 1 to one powered Signal Port.
+-- Press X at any time to abort and release the engines and signal.
 -- ============================================================================
 
-local VERSION = "2.5"
+local VERSION = "2.6"
 local TURN_Y = 400
 local APOGEE_Y = 1300
+local FUZE_PIN = 1
+local BURST_HEIGHT = 10      -- blocks above target Y
+local BURST_RADIUS = 10      -- horizontal tolerance in blocks
+local SHELL_OFFSET = 6       -- PC 5 at local Y=128, nose shell at Y=134
+local PORT_DELAY = 2/20      -- estimated Minecraft ticks for CEE and CBC
 local IDLE_THROTTLE = 0.015 -- final BOOST command before the ten-tick fade
 local MAX_BOOST_TILT = 66.0
 local MAX_SPEED = 95.0
@@ -139,6 +145,77 @@ local function fmtVec(v)
   return string.format("(%.2f,%.2f,%.2f)", v.x or 0, v.y or 0, v.z or 0)
 end
 
+-- CEE port queries run on the server thread. Keep them out of the
+-- last few ticks, where the ship can move ten blocks between samples.
+local wire = {status="OFF"}
+local function checkPort()
+  if not cee or not cee.getPortCount or not cee.isPortPowered or not cee.setOutput then
+    return "NO CEE"
+  end
+  local count = cee.getPortCount(FUZE_PIN)
+  if count ~= 1 then return "PORTS=" .. tostring(count) end
+  cee.setOutput(FUZE_PIN, false)
+  if not cee.isPortPowered(FUZE_PIN) then return "NO POWER" end
+  return "READY"
+end
+
+local function inspectPort()
+  local ok, status = pcall(checkPort)
+  wire.status = ok and status or "ERROR"
+  logLine(string.format("WIRED pin=%d status=%s height=%d offset=%d delay=%.2f%s",
+    FUZE_PIN, wire.status, BURST_HEIGHT, SHELL_OFFSET, PORT_DELAY,
+    ok and "" or " err=" .. tostring(status)))
+  flushLog()
+end
+
+local function resetPort()
+  if wire.high then
+    local ok, err = pcall(cee.setOutput, FUZE_PIN, false)
+    wire.high = not ok
+    logLine(ok and "WIRED output=0" or "WIRED reset error=" .. tostring(err))
+  end
+end
+
+local function updatePort(tick, now, dt, st, up, vx, vy, vz)
+  if wire.high and now >= wire.resetAt then resetPort() end
+  if wire.status ~= "READY" or vy >= 0 then return end
+  -- ship.position is the moving centre of mass. The two block centres
+  -- stay six blocks apart even when adding the port changes the mass.
+  local pc = st.computerPosition
+  if not pc then
+    wire.status = "NO PC POS"
+    logLine("WIRED disabled: missing computerPosition")
+    return
+  end
+  local height = pc.y + SHELL_OFFSET*up.y - groundY
+  -- CraftOS typically polls every two game ticks. If the best tick falls
+  -- between polls, keep the current RCS setting for one extra game tick.
+  local untilSignal = (height - BURST_HEIGHT)/(-vy) - PORT_DELAY
+  local wait = math.max(0, math.floor(untilSignal*20 + 0.5)/20)
+  if wait >= math.min(0.15,dt)-1e-4 then return end
+  local delay = wait + PORT_DELAY
+  local expected = height + vy*delay
+  local dx = pc.x + SHELL_OFFSET*up.x + vx*delay - targetX
+  local dz = pc.z + SHELL_OFFSET*up.z + vz*delay - targetZ
+  local distance = math.sqrt(dx*dx + dz*dz)
+  if height <= 0 or up.y >= 0 or distance > BURST_RADIUS then
+    wire.status = "SKIPPED"
+  else
+    if wait > 0 then sleep(wait) end
+    wire.high, wire.resetAt = true, os.clock() + 0.25
+    local ok, err = pcall(cee.setOutput, FUZE_PIN, true)
+    wire.status = ok and "SENT" or "ERROR"
+    if not ok then
+      logLine("WIRED set error=" .. tostring(err))
+      resetPort()
+    end
+  end
+  -- This records a requested signal, not confirmation of a CBC explosion.
+  logLine(string.format("%04d WIRED pin=%d %s sampleHeight=%.2f wait=%.2f expected=%.2f hDist=%.2f",
+    tick, FUZE_PIN, wire.status, height, wait, expected, distance))
+  flushLog()
+end
+
 -- Query Sable universal drag (default 0.09 s^-1 verified in Sable DimensionPhysics)
 local kDrag = 0.09
 if aero and aero.getUniversalDrag then
@@ -244,6 +321,7 @@ logLine(string.format("PROFILE ARC verticalY=%d peakY=%d RCS=attitude-only balan
   TURN_Y, APOGEE_Y, tostring(paired)))
 logLine(string.format("SUMMARY: mass=%.2f weight=%.1f mainCap=%.1f TWR=%.2f mains=%d nozzles=%d kDrag=%.4f",
   mass0,mass0*gMag0,mainCap,mainCap/(mass0*gMag0),#mains,#nozzles,kDrag))
+inspectPort()
 logLine("tick dt phase | posX posY posZ | hDist predR | vx vy vz | attErr dwnDeg | fyLoc tLoc(x,z) | main rcs | noseVsVelocity")
 flushLog()
 
@@ -573,7 +651,7 @@ local function flightLoop()
       flushLog()
     end
 
-    -- An abrupt stop during descent ends the flight. This does not confirm TNT ignition.
+    -- An abrupt stop during descent ends the flight. Check it before the port.
     if phase == "DIVE" then
       if (-vy) > peakDownSpd then peakDownSpd = -vy end
       if peakDownSpd > 15.0 and vy > -5.0 then
@@ -585,6 +663,12 @@ local function flightLoop()
         running = false
         break
       end
+      -- Recheck once with ample time left, away from the turn at apogee.
+      if not wire.checked and pos.y-groundY < 200 then
+        wire.checked = true
+        inspectPort()
+      end
+      if wire.checked then updatePort(tick, now, dt, st, upWorld, vx, vy, vz) end
     end
 
     -- ---------- Guidance Law per Phase ----------
@@ -656,6 +740,7 @@ local function flightLoop()
       print(string.format("Goal: %.1f, %.1f (%.1fm)", targetX, targetZ, hDist))
       print(string.format("HSpd: %.1f | Vy: %+.1f m/s", hSpdNow, vy))
       print(string.format("Slip: %.1f deg | M:%.0f R:%.0f", slip, mSum, rSum))
+      print(string.format("CEE %d: %s | Y+%d", FUZE_PIN, wire.status, BURST_HEIGHT))
       print("[X] ABORT")
     end
   end
@@ -676,6 +761,7 @@ local okRun, errRun = pcall(function()
   parallel.waitForAny(flightLoop, keyLoop)
 end)
 
+resetPort()
 pcall(thrusters.release)
 logLine(string.format("=== MISSILE END ok=%s err=%s reason=%s ===", tostring(okRun), tostring(errRun), abortReason))
 flushLog()

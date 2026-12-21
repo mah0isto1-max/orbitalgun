@@ -32,7 +32,7 @@ def rotation(q):
 
 
 def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
-           target_y=None, legacy=False, interactive=False):
+           target_y=None, legacy=False, interactive=False, port=None):
     lua = LuaRuntime()
     api = lua.globals()
     log = []
@@ -53,6 +53,16 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
     history = []
     held_ticks = 5 if move else 0
     released_at = interval * held_ticks
+    pin_writes = []
+    shell_height = None
+
+    def set_output(pin, value):
+        assert pin == 1
+        pin_writes.append((elapsed, value))
+        if value:
+            assert velocity[1] < 0 and np.all(previous[:4] == 0)
+            if port == "error":
+                raise RuntimeError("disconnected")
 
     def vec(v):
         return lua.table(x=float(v[0]), y=float(v[1]), z=float(v[2]))
@@ -60,11 +70,15 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
     def state():
         orientation = vec(q)
         orientation.w = float(q[3])
+        computer = position + .8 * rotation(q)[:, 1]
+        if port == "off_target":
+            computer[0] += 40
         return lua.table(position=vec(position), velocity=vec(velocity), orientation=orientation,
+                         computerPosition=vec(computer) if port != "no_position" else None,
                          angularVelocity=vec(np.degrees(rotation(q) @ spin)), mass=83)
 
     def advance(commands):
-        nonlocal elapsed, previous, spool, last, top, impact, max_slip
+        nonlocal elapsed, previous
         thrust = np.array([commands[i+1] for i in range(len(CAP))])
         assert np.all((thrust >= -1e-6) & (thrust <= CAP + 1e-6))
         for a, b in [(4, 5), (6, 7), (8, 9), (10, 11)]:
@@ -78,7 +92,12 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
                 position[:] = pad
             elapsed += interval
             return
-        for i in range(round(interval * 40)):
+        simulate(thrust, interval)
+        previous = thrust
+
+    def simulate(thrust, seconds):
+        nonlocal elapsed, spool, last, top, impact, max_slip, shell_height
+        for i in range(round(seconds * 40)):
             assert elapsed < 220, "Flight timed out"
             f = (previous if i < round(lag * 40) else thrust).copy()
             if i % 2 == 0:
@@ -97,6 +116,10 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
             velocity[:] += (body @ (f @ DIRECTION) / 83 - .09 * velocity - [0,11,0]) / 40
             position[:] += velocity / 40
             elapsed += .025
+            # Model a direct CEE port and a CBC block update two game ticks later.
+            if pin_writes and pin_writes[-1][1] and shell_height is None:
+                if elapsed - pin_writes[-1][0] >= .10 - 1e-6:
+                    shell_height = position[1] + 6.8 * body[1, 1] - goal[1]
             if position[1] < pad_y and elapsed < released_at + 1:
                 position[1], velocity[1] = pad_y, 0
             if position[1] < 400 and velocity[1] >= 0:
@@ -112,7 +135,6 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
                 impact = math.hypot(*(nose - goal)[::2])
                 velocity[1] = 0
                 break
-        previous = thrust
 
     nozzles = lua.table_from([
         lua.table(id=i+1, position=vec(p), direction=vec(DIRECTION[i]), maxThrust=float(CAP[i]),
@@ -122,19 +144,28 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
     api.ship = lua.table(isOnShip=lambda: True, getState=state,
                          getInertiaTensor=lambda: lua.table_from(INERTIA.tolist(), recursive=True))
     api.thrusters = lua.table(list=lambda: nozzles, setAll=advance, release=lambda: None)
+    if port is not None:
+        api.cee = lua.table(
+            getPortCount=lambda pin: {"missing": 0, "shared": 2}.get(port, 1),
+            isPortPowered=lambda pin: port != "unpowered" and not (port == "outage" and elapsed > 1),
+            setOutput=set_output,
+        )
     api.save = log.append
     api.os.clock = lambda: elapsed
     lua.execute("""
         function noop() end
         term={clear=noop,setCursorPos=noop}
         print=noop
-        sleep=noop
         textutils={serialize=function() return "" end}
         fs={exists=function() return false end,
             open=function() return {writeLine=save,close=noop,flush=noop} end}
         os.getComputerID=function() return 5 end
         parallel={waitForAny=function(f) f() end}
     """)
+    def sleep(seconds):
+        if history and impact is None:
+            simulate(previous, seconds)
+    api.sleep = sleep
     args = [float(goal[0]), float(goal[2])]
     if interactive:
         answers = iter([str(v) for v in args] + ["" if target_y is None else str(target_y)])
@@ -168,22 +199,39 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
         if phase in ("COAST", "DIVE"):
             assert np.all(thrust[:4] == 0)
     assert phases == ["VERTICAL", "BOOST", "COAST", "DIVE"], phases
+    if port == "ready":
+        assert sum(value for _, value in pin_writes) == 1 and not pin_writes[-1][1], pin_writes
+        assert shell_height is not None and abs(shell_height - 10) <= 2.7, shell_height
+        assert sum("WIRED pin=1 SENT" in line for line in log) == 1
+    elif port == "error":
+        assert sum(value for _, value in pin_writes) == 1 and not pin_writes[-1][1]
+        assert any("WIRED set error=" in line for line in log)
+        assert not any("WIRED pin=1 SENT" in line for line in log)
+    else:
+        assert not any(value for _, value in pin_writes), pin_writes
+        if port == "off_target":
+            assert any("WIRED pin=1 SKIPPED" in line for line in log)
     assert abs(top - 1300) < 1, top
     assert impact is not None and impact < 2, impact
     assert max_slip < 90, max_slip
     if distance == 452:
         assert max_slip < 15 and elapsed < 52
+    signal = f"Y+{shell_height:.2f}" if port == "ready" else str(port)
     print(f"{distance:6.1f} blocks, lag {lag:.2f}s, peak {top:.2f}, max slip {max_slip:.1f} deg, "
-          f"nose offset {impact:.2f}, time {elapsed:.1f}s")
+          f"nose offset {impact:.2f}, time {elapsed:.1f}s, port {signal}")
     return log
 
 
 if __name__ == "__main__":
     flight(452, 1.249)
-    flight(452, 1.249, lag=.10, legacy=True)
-    flight(695, -1.557, target_y=70, move=True, pad_y=90)
-    flight(100, .42, legacy=True, target_y=-35)
+    flight(452, 1.249, lag=.10, legacy=True, port="missing")
+    flight(695, -1.557, target_y=70, move=True, pad_y=90, port="ready")
+    flight(100, .42, legacy=True, target_y=-35, port="unpowered")
     flight(math.hypot(1109.5, 674), math.atan2(-674, -1109.5), lag=.10,
-           pad_y=-55.3, move=True, interactive=True)
-    flight(1925, 2.7)
-    flight(8000, -3.2, interval=.15)
+           pad_y=-55.3, move=True, interactive=True, port="ready")
+    flight(1925, 2.7, port="shared")
+    flight(8000, -3.2, interval=.15, port="outage")
+    flight(2081.65, -2.832, lag=.10, pad_y=-55.29, target_y=-60, port="ready")
+    flight(452, 0, port="no_position")
+    flight(452, .2, port="error")
+    flight(695, .7, port="off_target")
