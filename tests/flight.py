@@ -36,7 +36,7 @@ def rotation(q):
 
 def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
            target_y=None, legacy=False, interactive=False, port=None,
-           timer_lag=0., disk_full=False, wired_build=False):
+           timer_lag=0., disk_full=False, wired_build=False, cable=None):
     lua = LuaRuntime()
     api = lua.globals()
     log = []
@@ -199,7 +199,11 @@ def flight(distance, heading, interval=.10, lag=.05, *, move=False, pad_y=-55.,
             simulate(previous, seconds + timer_lag)
     api.sleep = sleep
     args = [float(goal[0]), float(goal[2])]
-    if interactive:
+    if cable:
+        harness = Path(__file__).with_name("cable.lua").read_text(encoding="utf8")
+        lua.execute(harness, PROGRAM, cable, *map(str, args), "" if target_y is None else str(target_y))
+        assert "CABLE command accepted from PC #9" in log
+    elif interactive:
         answers = iter([str(v) for v in args] + ["" if target_y is None else str(target_y)])
         def read():
             position[:] = [900., 455., -200.]
@@ -285,3 +289,5 @@ if __name__ == "__main__":
     flight(452, .2, port="rejected")
     flight(452, .2, port="partial_position")
     flight(452, .2, port="ready", disk_full=True)
+    flight(695, -1.557, target_y=70, pad_y=90, port="ready", cable="cee")
+    flight(452, .2, port="ready", cable="modem")

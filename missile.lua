@@ -1,14 +1,16 @@
 -- ============================================================================
--- missile.lua v2.7 | Create: Propulsion + Sable
+-- missile.lua v2.8 | Create: Propulsion + Sable
 -- VERTICAL -> BOOST -> COAST -> DIVE. All Y values are world coordinates.
 -- Usage: missile <targetX> <targetZ> [y=<targetY>] or run with no arguments.
+-- Cable: missile ground <rocketID> [modem] | missile receive [groundID] [modem]
+-- Use a dedicated CEE data cable on Signal 2, or two wired CC modems.
 -- Old calls with a numeric third argument still mean X Z apogee [targetY].
 -- The apogee argument is ignored, so no old script can change the ground Y.
 -- Optional CBC Wired Fuze: dedicate CEE Signal 1 to one powered Signal Port.
 -- Press X at any time to abort and release the engines and signal.
 -- ============================================================================
 
-local VERSION = "2.7"
+local VERSION = "2.8"
 local TURN_Y = 400
 local APOGEE_Y = 1300
 local FUZE_PIN = 1
@@ -74,14 +76,236 @@ local function computeAttError(curVec, desVec, fallbackAxis)
   end
 end
 
--- ---------- Target coordinates ----------
+-- ---------- Local console and preflight cable ----------
+local function readTarget()
+  write("Target X: ")
+  local x = tonumber(read())
+  write("Target Z: ")
+  local z = tonumber(read())
+  write("Target Y [launch Y]: ")
+  local y = read()
+  return x,z,y
+end
+
+local function validTarget(x,z,y)
+  return finite(x) and finite(z) and (y == nil or y == "" or
+    (finite(tonumber(y)) and tonumber(y) < APOGEE_Y))
+end
+
+-- The cable carries only coordinates and short status messages. No programs
+-- are transferred. IDs filter traffic on a trusted, dedicated game network.
+local function cableConsole(args)
+  local ground = args[1] == "ground"
+  local id = os.getComputerID()
+  local useModem = args[#args] == "modem"
+  if useModem then table.remove(args) end
+  local peer = tonumber(args[2])
+  if #args > 2 or (ground or args[2]) and
+      (not finite(peer) or peer < 0 or peer%1 ~= 0 or peer == id) then
+    error("Usage: ground <rocketID> [modem] or receive [groundID] [modem]")
+  end
+  local pin, channel = 2, 42805
+  local modem, side, opened
+  if useModem then
+    for _,name in ipairs(redstone.getSides()) do
+      if peripheral.getType(name) == "modem" then
+        local m = peripheral.wrap(name)
+        if m and not m.isWireless() then
+          if modem then error("Connect only one wired modem to this computer") end
+          modem,side = m,name
+        end
+      end
+    end
+    if not modem then error("Attach a wired CC modem directly to the computer") end
+    opened = not modem.isOpen(channel)
+    if opened then modem.open(channel) end
+  elseif not cee or not cee.send then
+    error("Missing CEE API. For wired CC modems add 'modem' to both commands.")
+  end
+
+  local function token()
+    return string.format("%.0f-%d", os.epoch("utc"), math.random(100000,999999))
+  end
+
+  local function send(to, kind, request, data)
+    local msg = table.concat({"OG28",id,to,kind,request,data}, "|")
+    if modem then return pcall(modem.transmit,channel,channel,msg) end
+    local ok,n = pcall(cee.send,pin,msg)
+    return ok and type(n) == "number" and n > 0
+  end
+
+  local function packet(event,a,b,c,d)
+    local raw
+    if modem then
+      if event ~= "modem_message" or a ~= side or b ~= channel or c ~= channel then return end
+      raw = d
+    else
+      if event ~= "cee_message" or a ~= pin then return end
+      raw = c
+    end
+    if type(raw) ~= "string" or #raw > 200 then return end
+    local from,to,kind,req,data = raw:match("^OG28|(%d+)|(%d+)|(%u+)|(%d+%-%d+)|(.+)$")
+    from = tonumber(from)
+    if tonumber(to) ~= id or not finite(from) or from == id then return end
+    if (peer and peer ~= from) or (not modem and b ~= from) then return end
+    return kind,from,req,data
+  end
+
+  local function header()
+    term.clear()
+    term.setCursorPos(1,1)
+    print((ground and "GROUND" or "RECEIVER") .. " v" .. VERSION .. "  PC #" .. id)
+    print(modem and ("Wired modem / " .. side) or "CEE data / Signal 2")
+  end
+
+  local function receiver()
+    local pending
+    local function idle()
+      pending = nil
+      header()
+      print("Waiting for ground " .. (peer and ("#" .. peer) or "station"))
+      print("[X] Exit")
+    end
+    idle()
+    while true do
+      local ev,a,b,c,d = os.pullEvent()
+      if ev == "key" and a == keys.x then return end
+      if pending and os.clock() >= pending.expires then idle() end
+      local kind,from,req,data = packet(ev,a,b,c,d)
+      if kind == "PREP" and (not pending or from == pending.from) then
+        local x,z,y = data:match("^([^|]+)|([^|]+)|([^|]*)$")
+        x,z = tonumber(x),tonumber(z)
+        if not validTarget(x,z,y) then
+          send(from,"ERR",req,"Invalid coordinates")
+        elseif not ship.isOnShip() then
+          send(from,"ERR",req,"Assemble the rocket first")
+        else
+          pending = {from=from,req=req,key=token(),expires=os.clock()+60,x=x,z=z,y=y}
+          os.startTimer(60)
+          header()
+          print("Ground #" .. from .. " / waiting for LAUNCH")
+          print("X " .. x .. "  Z " .. z .. "  Y " .. (y == "" and "pad" or y))
+          print("[X] Exit")
+          if not send(from,"READY",req,pending.key) then idle() end
+        end
+      elseif pending and from == pending.from and req == pending.req and data == pending.key then
+        if kind == "CANCEL" then
+          idle()
+        elseif kind == "START" then
+          if not ship.isOnShip() then
+            send(from,"ERR",req,"Ship detached")
+            idle()
+          else
+            -- Consume the request once. From here on flight is entirely local.
+            send(from,"ACK",req,pending.key)
+            return {pending.x,pending.z,pending.y ~= "" and ("y=" .. pending.y) or nil},from
+          end
+        end
+      end
+    end
+  end
+
+  local function answer(req, wanted, key)
+    local timer = os.startTimer(4)
+    while true do
+      local ev,a,b,c,d = os.pullEvent()
+      if ev == "timer" and a == timer then return nil,"No reply" end
+      local kind,_,request,data = packet(ev,a,b,c,d)
+      if request == req and (kind == "ERR" or (kind == wanted and (not key or key == data))) then
+        os.cancelTimer(timer)
+        if kind == "ERR" then return nil,data end
+        return data
+      end
+    end
+  end
+
+  local function station()
+    local x,z,y
+    while true do
+      header()
+      print("Rocket #" .. peer)
+      if not x then
+        repeat
+          x,z,y = readTarget()
+          if not validTarget(x,z,y) then print("Invalid coordinates. Y must be below 1300.") end
+        until validTarget(x,z,y)
+      end
+      header()
+      print("Rocket #" .. peer)
+      print("X " .. x .. "  Z " .. z .. "  Y " .. (y == "" and "pad" or y))
+      print("Checking cable...")
+      local req = token()
+      local key,err
+      if send(peer,"PREP",req,table.concat({x,z,y},"|")) then
+        key,err = answer(req,"READY")
+      else
+        err = "No receiver on cable"
+      end
+      local button = "[ L: LAUNCH ]"
+      local timer,buttonRow
+      if key then
+        print("READY / 60 s")
+        buttonRow = select(2,term.getCursorPos())
+        local bg = term.getBackgroundColor()
+        if term.isColor() then term.setBackgroundColor(colors.red) end
+        print(button)
+        if term.isColor() then term.setBackgroundColor(bg) end
+        timer = os.startTimer(60)
+      else
+        print(err)
+      end
+      print("[R] Retry  [E] Edit  [X] Exit")
+      while true do
+        local ev,a,b,c = os.pullEvent()
+        if timer and ev == "timer" and a == timer then
+          key,timer = nil,nil
+          term.setCursorPos(1,buttonRow-1)
+          term.clearLine()
+          print("Expired. Press R.")
+          term.clearLine()
+        elseif ev == "key" and (a == keys.x or a == keys.e or a == keys.r) then
+          if timer then os.cancelTimer(timer) end
+          if key then send(peer,"CANCEL",req,key) end
+          if a == keys.x then return end
+          if a == keys.e then x = nil end
+          break
+        elseif key and ((ev == "key" and a == keys.l and not b)
+            or (ev == "mouse_click" and a == 1 and b >= 1 and b <= #button and c == buttonRow)
+            or (ev == "cee_button" and a == "event")) then
+          os.cancelTimer(timer)
+          header()
+          print("Rocket #" .. peer)
+          if not send(peer,"START",req,key) then
+            print("Cable send failed. Check rocket.")
+          else
+            local ack,why = answer(req,"ACK",key)
+            print(ack and "Command accepted. Flight is local." or ("Unconfirmed: " .. why))
+          end
+          return
+        end
+      end
+    end
+  end
+
+  local ok,result,from = pcall(ground and station or receiver)
+  if opened then pcall(modem.close,channel) end
+  if not ok then error(result,0) end
+  return result,from
+end
+
+local args = {...}
+if args[1] == "ground" then cableConsole(args) return end
 if not ship or not thrusters then
   error("Missing ship or thrusters API (Create: Propulsion).")
+end
+local groundID
+if args[1] == "receive" then
+  args,groundID = cableConsole(args)
+  if not args then return end
 end
 if not ship.isOnShip() then error("Assemble the ship first.") end
 pcall(thrusters.release)
 
-local args = {...}
 local targetX, targetZ = tonumber(args[1]), tonumber(args[2])
 local targetYArg
 if #args == 0 then
@@ -89,12 +313,7 @@ if #args == 0 then
   term.setCursorPos(1,1)
   print("=== MISSILE v" .. VERSION .. " ===")
   print(string.format("Vertical to Y=%d | Peak Y=%d", TURN_Y, APOGEE_Y))
-  write("Target X: ")
-  targetX = tonumber(read())
-  write("Target Z: ")
-  targetZ = tonumber(read())
-  write("Target Y [launch Y]: ")
-  targetYArg = read()
+  targetX,targetZ,targetYArg = readTarget()
 elseif args[3] and tonumber(args[3]) then
   targetYArg = args[4]
   print("Ignoring legacy apogee. Fixed peak Y=" .. APOGEE_Y)
@@ -103,8 +322,7 @@ elseif args[3] then
   if not targetYArg or args[4] then error("Usage: missile <X> <Z> [y=<targetY>]") end
 end
 local userTargetY = tonumber(targetYArg)
-if not finite(targetX) or not finite(targetZ) or #args > 4
-    or (targetYArg and targetYArg ~= "" and not finite(userTargetY)) then
+if not validTarget(targetX,targetZ,targetYArg) or #args > 4 then
   error("Usage: missile <X> <Z> [y=<targetY>]")
 end
 
@@ -266,6 +484,7 @@ end
 
 logLine("================================================================")
 logLine("ICBM MISSILE v" .. VERSION .. " | PC ID: " .. tostring(os.getComputerID()))
+if groundID then logLine("CABLE command accepted from PC #" .. groundID) end
 -- Auto-scale attitude PID from inertia tensor
 local iTiltRef = 126.4
 local KP_TILT, KD_TILT, MAX_TORQUE = 530.0, 340.0, 570.0
